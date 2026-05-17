@@ -1,0 +1,3012 @@
+import random
+import os
+import platform
+import unicodedata
+
+# -------------------------
+# Ekran temizleme
+# -------------------------
+def clear_screen():
+    try:
+        if platform.system().lower().startswith("win"):
+            os.system("cls")
+        else:
+            os.system("clear")
+    except Exception:
+        print("\033[H\033[J", end="")
+
+# -------------------------
+# Oyun durumu
+# -------------------------
+envanter = []
+oltalar = []
+kazmalar = []
+equipped_rod = None
+equipped_kazma = None
+altin = 0
+can = 6
+max_can = 6
+seviye = 1
+xp = 0
+xp_to_next = 10
+gorevler = {}
+tamamlanan = []
+ENERGY = 100
+MAX_ENERGY = 100
+
+def restore_energy(amount):
+    global ENERGY
+    if amount <= 0:
+        return 0
+    before = ENERGY
+    ENERGY = min(MAX_ENERGY, ENERGY + amount)
+    return ENERGY - before
+
+def consume_energy(amount):
+    global ENERGY
+    if amount <= 0:
+        return True
+    if ENERGY < amount:
+        return False
+    ENERGY -= amount
+    return True
+
+# --- Kedi ve Ateş Topu durumu ---
+cat_found = False                # kediyi bulduk mu
+fireball_skill_owned = False     # ateş topu skilline sahip miyiz
+mutlak_sifir_skill_owned = False  # mutlak sıfır skilline sahip miyiz
+cat_task_accepted = False        # köylünün görevini kabul ettin mi
+FIREBALL_ENERGY_COST = 49        # ateş topu enerji maliyeti
+FIREBALL_REQUIRED_SALDIRS = 2    # ateş topu atıldıktan sonra kaç 'saldir' yapılmalı
+fireball_saldir_counter = 0      # kalan 'saldir' sayacı (0 = hazır)
+# ----------------------------------
+
+bilmece_done = False
+sandik_done = False
+
+weapon_slot = None
+shield_slot = None
+
+last_craft = None
+
+dungeon_completed = False
+highest_cleared_floor = 0
+
+# -------------------------
+# Sabitler (anahtar isimler)
+# -------------------------
+ITEM_BALIK = "balik"
+ITEM_ELMA = "elma"
+ITEM_IKSIR = "iksir"
+ITEM_KALKAN = "kalkan"
+ITEM_BALTA = "balta"
+ITEM_KILIC = "kilic"
+ITEM_ANAHTAR = "anahtar"
+ITEM_ODUN = "odun"
+ITEM_TAS = "tas"
+ITEM_DEMIR = "demir"
+ITEM_ELMAS = "elmas"
+ITEM_EFSANE_KILIC = "efsane_kilic"
+ITEM_YADIGAR = "yadigar"
+ITEM_ALTIN = "altin"
+ITEM_MUTLAK_SIFIR = "mutlak_sifir"
+MUTLAK_MISS_TURNS = 2
+MUTLAK_DAMAGE_REDUCTION = 0.20  # %20
+
+ITEM_TAS_KAZMA = "tas_kazma"
+ITEM_DEMIR_KAZMA = "demir_kazma"
+ITEM_ELMAS_KAZMA = "elmas_kazma"
+
+CMD_GERI = "geri"
+CMD_INCELE = "incele"
+CMD_KUSAN = "kusan"
+CMD_CIKAR = "cikar"
+CMD_YE = "ye"
+CMD_IC = "ic"
+CMD_KULLAN = "kullan"
+CMD_BASARIM = "basarim"
+CMD_YAP = "yap"
+CMD_GERI_AL = "geri_al"
+
+gorevler.update({
+    "gorev1": {
+        "title": "Kayıp Balıkçı",
+        "description": "Balıkçıya 1 balık getir.",
+        "reward": {"type": "altin", "amount": 2},
+        "xp": 5,
+        "requirements": {"item": {"balik": 1}}
+    },
+    "gorev2": {
+        "title": "Taş Toplama",
+        "description": "10 taş topla.",
+        "reward": {"type": "altin", "amount": 3},
+        "xp": 3,
+        "requirements": {"item": {"tas": 10}}
+    }
+})
+
+accepted_tasks = {}
+def task_status(gid):
+    if gid in tamamlanan:
+        return "tamamlandi"
+    if gid in accepted_tasks:
+        return "kabul"
+    if gid in gorevler:
+        return "kilitli"
+    return "yok"
+
+def check_task_requirements(gid):
+    g = gorevler.get(gid)
+    if not g:
+        return False
+    req = g.get("requirements")
+    if not req:
+        return False
+
+    snapshot = accepted_tasks.get(gid, {}).get("start_counts")
+    if snapshot is None:
+        return False
+
+    item_reqs = req.get("item", {}) if isinstance(req, dict) else {}
+    if item_reqs:
+        inv_counts = count_items()
+        for item_key, needed in item_reqs.items():
+            cur = inv_counts.get(normalize(item_key), 0)
+            start = snapshot.get(normalize(item_key), 0)
+            collected_since_accept = cur - start
+            if collected_since_accept < needed:
+                return False
+        return True
+
+    return False
+
+# -------------------------
+# Gösterim adları (tanım yapılırken kullanılacak)
+# -------------------------
+DISPLAY_NAMES = {
+    "balik": "Balık",
+    "elma": "Elma",
+    "iksir": "İksir",
+    "kalkan": "Kalkan",
+    "balta": "Balta",
+    "kilic": "Kılıç",
+    "anahtar": "Anahtar",
+    "odun": "Odun",
+    "tas": "Taş",
+    "demir": "Demir",
+    "elmas": "Elmas",
+    "efsane_kilic": "Efsane Kılıç",
+    "tas_kazma": "Taş Kazma",
+    "demir_kazma": "Demir Kazma",
+    "elmas_kazma": "Elmas Kazma",
+    "yadigar": "Yadigar",
+    "mutlak_sifir": "Mutlak Sıfır",
+}
+
+def display_name(item):
+    if not isinstance(item, str):
+        return str(item)
+    key = normalize(item)
+    return DISPLAY_NAMES.get(key, item.capitalize())
+
+# -------------------------
+# Olta sistemi sabitleri
+# -------------------------
+# Tier order: basit < iyi < usta < efsane
+ROD_TIERS = ["basit", "iyi", "usta", "efsane"]
+
+RODS = {
+    "basit": {"drop_chance": 0.6, "durability": 6, "quality": 0},
+    "iyi":   {"drop_chance": 0.25, "durability": 12, "quality": 1},
+    "usta":  {"drop_chance": 0.12, "durability": 20, "quality": 2},
+    "efsane":{"drop_chance": 0.03, "durability": 40, "quality": 4}
+}
+
+def display_rod_type(type_key):
+    return type_key.capitalize()
+
+def display_rod(rod):
+    t = normalize(rod.get("type", ""))
+    dur = rod.get("durability", 0)
+    return f"{t}_olta[{dur}]"
+
+def highest_owned_rod_tier_index():
+    highest = -1
+    for r in oltalar:
+        try:
+            idx = ROD_TIERS.index(normalize(r["type"]))
+            if idx > highest:
+                highest = idx
+        except ValueError:
+            continue
+    if equipped_rod:
+        try:
+            idx = ROD_TIERS.index(normalize(equipped_rod["type"]))
+            if idx > highest:
+                highest = idx
+        except ValueError:
+            pass
+    return highest
+
+def try_drop_rod():
+    highest = highest_owned_rod_tier_index()
+    candidates = []
+    for t, info in RODS.items():
+        try:
+            idx = ROD_TIERS.index(t)
+        except ValueError:
+            continue
+        if idx > highest:
+            candidates.append((t, info))
+    if not candidates:
+        return None
+    total = sum(info["drop_chance"] for _, info in candidates)
+    if total <= 0:
+        return None
+    r = random.random() * total
+    cum = 0.0
+    for t, info in candidates:
+        cum += info["drop_chance"]
+        if r < cum:
+            return t
+    return None
+
+def get_best_rod():
+    if equipped_rod:
+        return equipped_rod
+    if not oltalar:
+        return None
+    return max(oltalar, key=lambda o: (o["quality"], o["durability"]))
+
+def _handle_broken_rod(rod):
+    global oltalar, envanter, equipped_rod
+
+    if not isinstance(rod, dict):
+        return
+
+    rod_key = normalize(rod.get("type", ""))
+
+    try:
+        if equipped_rod is rod:
+            equipped_rod = None
+    except Exception:
+        if equipped_rod and normalize(equipped_rod.get("type", "")) == rod_key:
+            equipped_rod = None
+
+    try:
+        if rod in oltalar:
+            oltalar = [r for r in oltalar if r is not rod]
+    except Exception:
+        oltalar = [r for r in oltalar if normalize(r.get("type", "")) != rod_key]
+
+    try:
+        for i, e in enumerate(list(envanter)):
+            if isinstance(e, dict) and normalize(e.get("type")) == rod_key:
+                envanter.pop(i)
+                break
+    except Exception:
+        pass
+
+    print(f"{display_rod(rod)} kırıldı ve kaldırıldı.")
+
+def use_rod_for_fishing(rod):
+    global oltalar, equipped_rod, envanter
+
+    if not isinstance(rod, dict):
+        return 0, False
+    if rod.get("durability", 0) <= 0:
+        _handle_broken_rod(rod)
+        return 0, False
+
+    rod["durability"] = int(rod.get("durability", 0)) - 1
+
+    if rod.get("durability", 0) <= 0:
+        _handle_broken_rod(rod)
+        return 1, True
+
+    return 1, True
+
+# -------------------------
+# Kazma türleri
+# -------------------------
+KAZMA_ORDER = ["tas_kazma", "demir_kazma", "elmas_kazma"]
+KAZMA_TYPES = {
+    "tas_kazma": {"durability": 16},
+    "demir_kazma": {"durability": 32},
+    "elmas_kazma": {"durability": 64}
+}
+
+def display_kazma(k):
+    t = normalize(k.get("type", ""))
+    if t.endswith("_kazma"):
+        return f"{t}[{k.get('durability', 0)}]"
+    return f"{t}_kazma[{k.get('durability', 0)}]"
+
+def get_best_kazma():
+    # Eğer kuşanmış kazma varsa onu döndür
+    if equipped_kazma:
+        return equipped_kazma
+    # Aksi halde kazmalar listesinden en dayanıklı olanı döndür
+    if not kazmalar:
+        return None
+    return max(kazmalar, key=lambda k: k.get("durability", 0))
+
+# -------------------------
+# Silah dayanıklılıkları (kuşanıldığında tutulacak max değerler)
+# -------------------------
+WEAPON_TYPES = {
+    ITEM_BALTA: {"durability": 15},
+    ITEM_KILIC: {"durability": 25},
+    ITEM_EFSANE_KILIC: {"durability": 35},
+    ITEM_YADIGAR: {"durability": 45}
+}
+
+# -------------------------
+# Başarı bilgileri
+# -------------------------
+ACHIEVEMENT_INFO = {
+    "ilk_balik": "İlk Balık",
+    "madenci": "Madenci (10 taş)",
+    "canavar_avcisi": "Canavar Avcısı (5 düşman)",
+    "usta_zanaatkar": "Usta Zanaatkar (ilk craft)"
+}
+
+# -------------------------
+# İstatistikler ve başarılar
+# -------------------------
+stats = {
+    "balik": 0,
+    "tas": 0,
+    "demir": 0,
+    "dusman_yenildi": 0,
+    "craft_deneme": 0,
+    "craft_basari": 0
+}
+achievements = {
+    "ilk_balik": False,
+    "madenci": False,
+    "canavar_avcisi": False,
+    "usta_zanaatkar": False
+}
+
+def check_achievements():
+    if stats.get("balik", 0) >= 1 and not achievements["ilk_balik"]:
+        achievements["ilk_balik"] = True
+        print("\nBaşarı kazandın: İlk Balık!")
+    if stats.get("tas", 0) >= 10 and not achievements["madenci"]:
+        achievements["madenci"] = True
+        print("\nBaşarı kazandın: Madenci (10 taş)!")
+    if stats.get("dusman_yenildi", 0) >= 5 and not achievements["canavar_avcisi"]:
+        achievements["canavar_avcisi"] = True
+        print("\nBaşarı kazandın: Canavar Avcısı (5 düşman)!")
+    if stats.get("craft_basari", 0) >= 1 and not achievements["usta_zanaatkar"]:
+        achievements["usta_zanaatkar"] = True
+        print("\nBaşarı kazandın: Usta Zanaatkar!")
+
+def show_achievements():
+    print("\n--- Başarılar ---")
+    for key, title in ACHIEVEMENT_INFO.items():
+        status = "Kazanıldı" if achievements.get(key, False) else "Kilitli"
+        print(f"{title}: {status}")
+    print("-----------------")
+
+# -------------------------
+# Yardımcılar
+# -------------------------
+def normalize(s):
+    if not isinstance(s, str):
+        return ""
+    s = s.lower().strip()
+    s = unicodedata.normalize('NFKD', s)
+    s = ''.join(ch for ch in s if not unicodedata.combining(ch))
+    trans = str.maketrans("ığüşöçİĞÜŞÖÇ", "igusocIGUSOC")
+    s = s.translate(trans)
+    s = ''.join(s.split())
+    return s
+
+def item_type(e):
+    return e.get("type") if isinstance(e, dict) else e
+
+def add_to_inventory(item, crafted=False):
+    envanter.append({"type": item, "crafted": bool(crafted)})
+    for gid in list(accepted_tasks.keys()):
+        if check_task_requirements(gid):
+            _auto_complete_task(gid)
+
+def remove_from_inventory(item, crafted_only=False):
+    key = normalize(item)
+    for i, entry in enumerate(envanter):
+        t = entry.get("type") if isinstance(entry, dict) else entry
+        t_norm = normalize(t)
+        if t_norm == key:
+            if crafted_only and (not isinstance(entry, dict) or not entry.get("crafted", False)):
+                continue
+            envanter.pop(i)
+            return True
+    return False
+
+def migrate_envanter():
+    global envanter
+    new = []
+    for it in envanter:
+        if isinstance(it, dict):
+            new.append(it)
+        else:
+            new.append({"type": it, "crafted": False})
+    envanter = new
+
+def merchant_show_sellable():
+    sellable = {}
+    for e in envanter:
+        if not isinstance(e, dict):
+            continue
+        if e.get("crafted", False):
+            k = normalize(e.get("type"))
+            sellable[k] = sellable.get(k, 0) + 1
+    if not sellable:
+        print("Tüccara satabileceğin craft edilmiş eşyan yok.")
+        return
+    print("Tüccara satabileceğin öğeler:")
+    for k, v in sorted(sellable.items()):
+        print(f"- {k} x{v}")
+
+def format_inventory_for_display():
+    parts = []
+    inv_counts = count_items()
+
+    # Silah anahtarları (envanterdeki item tipleri)
+    weapon_keys = {
+        normalize(ITEM_KILIC),
+        normalize(ITEM_BALTA),
+        normalize(ITEM_EFSANE_KILIC),
+        normalize(ITEM_YADIGAR)
+    }
+
+    # Kazma anahtarları
+    kazma_keys = set()
+    for k in KAZMA_ORDER:
+        kazma_keys.add(normalize(k))
+
+    # Oltalar envanterde ayrı tutuluyorsa tipleri (örnek: "basit_olta") varsa onları da hariç tut
+    rod_keys = set()
+    for t in ROD_TIERS:
+        rod_keys.add(normalize(f"{t}_olta"))
+
+    # Envanterdeki öğeleri dolaş, silah/olta/kazma olanları atla
+    for key, qty in sorted(inv_counts.items()):
+        if key in weapon_keys or key in kazma_keys or key in rod_keys:
+            continue
+        parts.append(f"{display_name(key)} x{qty}")
+
+    # NOT: Oltalar ve kazmalar ayrı fonksiyonlarda/alanlarda gösteriliyor,
+    # bu fonksiyon sadece "Eşyalar" kısmı için kullanılacak.
+    return ", ".join(parts) if parts else "[]"
+
+def equip_item_from_entry(entry):
+    global weapon_slot, shield_slot, equipped_kazma, kazmalar, envanter
+
+    itype = item_type(entry)
+    key = normalize(itype)
+
+    # --- Kazma kuşanma mantığı (kazma tipleri) ---
+    # Eğer entry bir kazma tipi ise (ör. "tas_kazma", "demir_kazma", "elmas_kazma")
+    if key in set(normalize(k) for k in KAZMA_ORDER):
+        # Eğer entry dict değilse (string verilmişse) önce kazmalar içinde ara, sonra envanterde ara
+        found = None
+        if not isinstance(entry, dict):
+            for k in kazmalar:
+                if normalize(k.get("type", "")) == key:
+                    found = k
+                    break
+            if not found:
+                for e in list(envanter):
+                    if normalize(item_type(e)) == key:
+                        found = e
+                        break
+        else:
+            found = entry
+
+        if not found:
+            print("Kuşanılacak kazma bulunamadı.")
+            return False
+
+        # Eğer aynı nesne zaten kuşanmışsa hiçbir şey yapma
+        if equipped_kazma is found:
+            print(f"{display_name(item_type(equipped_kazma))} zaten kuşanmış.")
+            return True
+
+        # Mevcut kuşanmış kazmayı geri koy (varsa)
+        if equipped_kazma:
+            if equipped_kazma not in kazmalar:
+                kazmalar.append(equipped_kazma)
+
+        # Yeni kazmayı kazmalar listesinden ve envanterden kaldır (çift sayımı engelle)
+        try:
+            if found in kazmalar:
+                kazmalar.remove(found)
+        except Exception:
+            pass
+        try:
+            if found in envanter:
+                envanter.remove(found)
+        except Exception:
+            pass
+
+        equipped_kazma = found
+        print(f"{display_name(item_type(equipped_kazma))} kuşandın.")
+        return True
+
+    # --- Silah türleri ---
+    if key in (normalize(ITEM_KILIC), normalize(ITEM_BALTA), normalize(ITEM_EFSANE_KILIC), normalize(ITEM_YADIGAR)):
+        # envanterde aynı tipte dict bir öğe var mı diye bak (varsa onu kullan)
+        found = None
+        try:
+            for e in list(envanter):
+                if normalize(item_type(e)) == key and isinstance(e, dict):
+                    found = e
+                    break
+        except Exception:
+            found = None
+
+        # entry dict değilse (string vs.) önce envanterdeki dict'i kullan, yoksa yeni dict oluştur
+        if not isinstance(entry, dict):
+            if found:
+                weapon = found
+            else:
+                # Burada key normalize edilmiş form; WEAPON_TYPES anahtarları ITEM_* sabitleri olduğundan
+                # item_type(entry) ile gelen değeri ITEM sabitleriyle karşılaştırmak için normalize kullan
+                itype = item_type(entry)
+                # Eğer item_type(entry) zaten ITEM_* sabitlerinden birinin değeriyse doğrudan kullan
+                maxd = WEAPON_TYPES.get(itype, {}).get("durability", None)
+                # Eğer WEAPON_TYPES'da yoksa normalize edilmiş key ile de dene
+                if maxd is None:
+                    maxd = WEAPON_TYPES.get(normalize(itype), {}).get("durability", None)
+                weapon = {"type": itype, "durability": maxd if maxd is not None else 1}
+        else:
+            # entry zaten dict ise onu kullan; eksikse max dayanıklılığı ekle
+            weapon = entry
+            wk = item_type(weapon)
+            maxd = WEAPON_TYPES.get(wk, {}).get("durability", None)
+            if maxd is None:
+                maxd = WEAPON_TYPES.get(normalize(wk), {}).get("durability", weapon.get("durability", 1))
+            if "durability" not in weapon:
+                weapon["durability"] = maxd if maxd is not None else weapon.get("durability", 1)
+
+        # Eğer aynı nesne zaten kuşanmışsa hiçbir şey yapma
+        if weapon_slot is weapon:
+            print(f"{display_name(item_type(weapon_slot))} zaten kuşanmış.")
+            return True
+
+        # Mevcut kuşanmış silahı geri koy (varsa)
+        if weapon_slot:
+            try:
+                if weapon_slot not in envanter:
+                    envanter.append(weapon_slot)
+            except Exception:
+                pass
+
+        # Yeni kuşanmış silahı envanterden kaldır (çift sayımı engelle)
+        try:
+            if weapon in envanter:
+                envanter.remove(weapon)
+        except Exception:
+            pass
+
+        # Yeni kuşanmış silahı ata
+        weapon_slot = weapon
+        # Kuşanma anında dayanıklılık doğrulama/çıktısı
+        try:
+            wk_display = item_type(weapon_slot)
+            maxd_display = WEAPON_TYPES.get(wk_display, {}).get('durability', WEAPON_TYPES.get(normalize(wk_display), {}).get('durability', '?'))
+            print(f"{display_name(item_type(weapon_slot))} kuşandın. Dayanıklılık: {weapon_slot.get('durability', '?')}/{maxd_display}")
+        except Exception:
+            print(f"{display_name(item_type(weapon_slot))} kuşandın.")
+
+        return True
+
+    # --- Kalkan ---
+    if key == normalize(ITEM_KALKAN):
+        shield_slot = entry
+        print(f"{display_name(item_type(shield_slot))} kuşandın.")
+        return True
+
+    # Diğerleri kuşanılamaz
+    print(f"{display_name(itype)} kuşanılamıyor.")
+    return False
+
+# -------------------------
+# Zindan tanımı ve yardımcılar
+# -------------------------
+dungeon = {"name": "Karanlık Zindan", "floors": []}
+
+def make_dungeon_floor(floor_number):
+    base_guc = 1 + floor_number // 2
+    base_hp = 4 + floor_number * 2
+    xp_reward = 3 + floor_number
+    enemy = {
+        "name": f"Zindan Canavarı Lv{floor_number}",
+        "guc": base_guc,
+        "hp": base_hp,
+        "xp": xp_reward
+    }
+    if floor_number % 10 == 0:
+        reward = {"type": ITEM_ELMAS, "amount": 1}
+    elif floor_number % 5 == 0:
+        reward = {"type": ITEM_DEMIR, "amount": 1}
+    else:
+        reward = {"type": ITEM_BALIK, "amount": 1}
+    return {
+        "id": floor_number,
+        "name": f"Kat {floor_number}",
+        "enemy": enemy,
+        "reward": reward,
+        "difficulty": floor_number
+    }
+
+def add_dungeon_floor(floor_id, name=None, enemy=None, reward=None, difficulty=None):
+    if name is None:
+        name = f"Kat {floor_id}"
+    if enemy is None:
+        enemy = {"name": f"Zindan Canavarı Lv{floor_id}", "guc": 1 + floor_id//2, "hp": 4 + floor_id*2, "xp": 3 + floor_id}
+    if reward is None:
+        reward = {"type": ITEM_BALIK, "amount": 1}
+    if difficulty is None:
+        difficulty = floor_id
+
+    floor = {"id": floor_id, "name": name, "enemy": enemy, "reward": reward, "difficulty": difficulty}
+
+    if any(f.get("id") == floor_id for f in dungeon["floors"]):
+        dungeon["floors"][:] = [f for f in dungeon["floors"] if f.get("id") != floor_id]
+    dungeon["floors"].append(floor)
+    dungeon["floors"].sort(key=lambda f: f.get("id", 0))
+
+add_dungeon_floor(
+    1,
+    name="Giriş Katı",
+    enemy={"name":"Zindan Gözcüsü","guc":1,"hp":4,"xp":6},
+    reward={"type": ITEM_BALTA, "amount": 1},
+    difficulty=1
+)
+
+add_dungeon_floor(
+    2,
+    name="Derin Koridor",
+    enemy={"name":"Koridor Bekçisi","guc":3,"hp":8,"xp":10},
+    reward={"type": ITEM_BALIK, "amount": 10},
+    difficulty=2
+)
+
+add_dungeon_floor(
+    3,
+    name="Taş Merdivenler",
+    enemy={"name":"Goblin","guc":4,"hp":10,"xp":12},
+    reward={"type": ITEM_ODUN, "amount": 5},
+    difficulty=3
+)
+
+add_dungeon_floor(
+    4,
+    name="Eski Koridor",
+    enemy={"name":"Kurt","guc":5,"hp":12,"xp":14},
+    reward={"type": ITEM_TAS, "amount": 5},
+    difficulty=4
+)
+
+add_dungeon_floor(
+    5,
+    name="Nemli Oda",
+    enemy={"name":"Yarasa","guc":6,"hp":14,"xp":16},
+    reward={"type": ITEM_MUTLAK_SIFIR, "amount": 1},
+    difficulty=5
+)
+
+add_dungeon_floor(
+    6,
+    name="Dar Geçit",
+    enemy={"name":"İskelet","guc":7,"hp":16,"xp":18},
+    reward={"type": ITEM_DEMIR, "amount": 2},
+    difficulty=6
+)
+
+add_dungeon_floor(
+    7,
+    name="Karanlık Köşe",
+    enemy={"name":"Zombi","guc":8,"hp":18,"xp":20},
+    reward={"type": ITEM_ELMAS, "amount": 2},
+    difficulty=7
+)
+
+add_dungeon_floor(
+    8,
+    name="Sessiz Salon",
+    enemy={"name":"Trol","guc":9,"hp":20,"xp":22},
+    reward={"type": ITEM_IKSIR, "amount": 1},
+    difficulty=8
+)
+
+add_dungeon_floor(
+    9,
+    name="Uzun Koridor",
+    enemy={"name":"Ork","guc":10,"hp":22,"xp":24},
+    reward={"type": ITEM_KALKAN, "amount": 1},
+    difficulty=9
+)
+
+add_dungeon_floor(
+    10,
+    name="Boss Katı",
+    enemy={"name":"Taş Dev","guc":15,"hp":40,"xp":50},
+    reward={"type": "chest"},
+    difficulty=10
+)
+
+dungeon["floors"].sort(key=lambda f: f.get("id", 0))
+def use_mutlak_sifir(target_enemy):
+    if not mutlak_sifir_skill_owned:
+        print("Mutlak Sıfır skilli yok.")
+        return False
+
+    target_enemy["mutlak_miss"] = MUTLAK_MISS_TURNS
+    target_enemy["mutlak_kullanildi"] = True
+    print(f"{target_enemy.get('name','Düşman')} Mutlak Sıfır ile donduruldu: {MUTLAK_MISS_TURNS} tur saldırı atlayacak.")
+    return True
+# --- Oyuncu ismi alma (başlangıçta) ---
+def ask_player_name():
+    try:
+        name = input("İsminizi giriniz. Eğer girilmezse Kahraman olarak belirlenecektir: ").strip()
+    except Exception:
+        name = ""
+    if not name:
+        name = "Kahraman"
+    print(f"Hoş geldin, {name}!")
+    return name
+
+# Program başında bir kere çalıştırılacak global değişken
+player_name = ask_player_name()
+if normalize(player_name) == normalize("Luthyrel"):
+    can = 999
+    max_can = 999
+    ENERGY = 9999
+    MAX_ENERGY = 9999
+# ---------------------------------------
+
+def count_items():
+    counts = {}
+    for e in envanter:
+        t = e.get("type") if isinstance(e, dict) else e
+        key = normalize(t)
+        counts[key] = counts.get(key, 0) + 1
+    return counts
+
+def count_rods():
+    counts = {}
+    for r in oltalar:
+        key = normalize(r.get("type", ""))
+        counts[key] = counts.get(key, 0) + 1
+    if equipped_rod:
+        try:
+            if not any(r is equipped_rod for r in oltalar):
+                key = normalize(equipped_rod.get("type", ""))
+                counts[key] = counts.get(key, 0) + 1
+        except Exception:
+            pass
+    return counts
+
+def format_rods_for_display():
+    # Önce tip bazlı sayımı sıfırla
+    counts = {f"{normalize(t)}_olta": 0 for t in ROD_TIERS}
+
+    # oltalar listesindeki her öğeyi doğru tiera ekle
+    for r in oltalar:
+        t = normalize(r.get("type", "")) if isinstance(r, dict) else normalize(r)
+        # eğer tip doğrudan "basit","iyi" gibi geliyorsa "_olta" ekle
+        key = f"{t}_olta" if not t.endswith("_olta") else t
+        # Eğer beklenmeyen bir anahtar varsa counts'a ekle (tolerans)
+        if key not in counts:
+            counts[key] = 0
+        counts[key] += 1
+
+    # Kuşanmış oltayı say (eğer oltalar listesinde referans yoksa)
+    if equipped_rod:
+        try:
+            t = normalize(equipped_rod.get("type", "")) if isinstance(equipped_rod, dict) else normalize(equipped_rod)
+            key = f"{t}_olta" if not t.endswith("_olta") else t
+            # Eğer aynı tip oltalar listede zaten sayıldıysa ekstra ekleme yapma,
+            # ama referans bazlı kontrol daha güvenli: eğer equipped_rod referansı oltalar içinde yoksa ekle
+            present_ref = any(equipped_rod is r for r in oltalar)
+            if not present_ref:
+                counts[key] = counts.get(key, 0) + 1
+        except Exception:
+            pass
+
+    # Şimdi ROD_TIERS sırasına göre çıktı oluştur
+    parts = []
+    for tier in ROD_TIERS:
+        key = f"{normalize(tier)}_olta"
+        qty = counts.get(key, 0)
+        if qty > 0:
+            parts.append(f"{key} x{qty}")
+
+    # Eğer counts'ta ROD_TIERS dışında anahtarlar varsa (tolerans) bunları sona ekle
+    for k in sorted(counts.keys()):
+        if k not in {f"{normalize(t)}_olta" for t in ROD_TIERS} and counts.get(k, 0) > 0:
+            parts.append(f"{k} x{counts[k]}")
+
+    return ", ".join(parts) if parts else "Yok"
+
+def count_kazmas():
+    counts = {}
+    for k in kazmalar:
+        key = normalize(k.get("type", ""))
+        if not key.endswith("_kazma"):
+            key = key + "_kazma"
+        counts[key] = counts.get(key, 0) + 1
+
+    # equipped_kazma'yi yalnızca kazmalar listesinde yoksa say
+    if equipped_kazma:
+        key = normalize(item_type(equipped_kazma))
+        if not key.endswith("_kazma"):
+            key = key + "_kazma"
+        if not any(equipped_kazma is k for k in kazmalar):
+            counts[key] = counts.get(key, 0) + 1
+    return counts
+
+def status():
+    global weapon_slot, shield_slot
+
+    print(f"Karakter: {player_name}")
+    print(f"\nCan {can}/{max_can}    Altın {altin}    Seviye {seviye}    XP {xp}/{xp_to_next}")
+    print(f"Enerji {ENERGY}/{MAX_ENERGY}")
+    if fireball_skill_owned:
+        if fireball_saldir_counter == 0:
+            print("Skill: Ateş Topu (hazır)")
+        else:
+            print(f"Skill: Ateş Topu (kısıtlı, {fireball_saldir_counter} saldir daha gerekli)")
+    if mutlak_sifir_skill_owned:
+        print("Skill: Mutlak Sıfır (Savaş Başı 1 Kere Kullanılabilir")
+    if weapon_slot and isinstance(weapon_slot, dict):
+        print(f"Silah geliştirme: +{weapon_slot.get('upgrade', 0)}")
+    if shield_slot and isinstance(shield_slot, dict):
+        print(f"Kalkan geliştirme: +{shield_slot.get('upgrade', 0)}")
+    # Envanter: (sadece eşyalar; silah/olta/kazma hariç)
+    inv_display = format_inventory_for_display()
+    print("Eşyalar:", inv_display)
+
+    # Silahlar: (envanterdeki silahlar ve kuşanmış silah)
+    weapon_keys = {
+        normalize(ITEM_KILIC),
+        normalize(ITEM_BALTA),
+        normalize(ITEM_EFSANE_KILIC),
+        normalize(ITEM_YADIGAR)
+    }
+    # Envanterdeki silahları say
+    inv_counts = count_items()
+    weapon_display_parts = []
+    for key, qty in sorted(inv_counts.items()):
+        if key in weapon_keys:
+            weapon_display_parts.append(f"{display_name(key)} x{qty}")
+
+    # Eğer kuşanmış silah envanterde yoksa onu da göster
+    if weapon_slot:
+        wk = item_type(weapon_slot)
+        if isinstance(weapon_slot, dict) and "durability" in weapon_slot:
+            name = display_name(wk)
+            print(f"Silah: {name}[{weapon_slot.get('durability', 0)}] (kuşanmış)")
+        else:
+            print(f"Silah: {display_name(wk)} (kuşanmış)")
+
+    if weapon_display_parts:
+        print("Silahlar:", ", ".join(weapon_display_parts))
+    else:
+        print("Silahlar: Yok")
+
+    # Oltalar detay
+    if oltalar or equipped_rod:
+        print("Oltalar:", format_rods_for_display())
+    else:
+        print("Oltalar: Yok")
+
+    # Kazmalar detay
+    if kazmalar or equipped_kazma:
+        kaz_parts = []
+        for k in kazmalar:
+            part = display_kazma(k).lower()
+            if equipped_kazma is k:
+                part += " (kuşanmış)"
+            kaz_parts.append(part)
+        if equipped_kazma and equipped_kazma not in kazmalar:
+            kaz_parts.append(f"{display_kazma(equipped_kazma).lower()} (kuşanmış)")
+        print("Kazmalar:", ", ".join(kaz_parts))
+    else:
+        print("Kazmalar: Yok")
+
+    w = display_name(item_type(weapon_slot)) if weapon_slot else "Yok"
+    sld = display_name(item_type(shield_slot)) if shield_slot else "Yok"
+    print(f"Ekipman - Silah: {w}    Kalkan: {sld}")
+    unlocked = sum(1 for v in achievements.values() if v)
+    total = len(achievements)
+    print(f"Başarılar {unlocked}/{total} (detay için 'basarim' yaz)")
+
+def gain_xp(miktar):
+    global xp, seviye, xp_to_next, max_can
+    xp += miktar
+    print(f"XP +{miktar}")
+    while xp >= xp_to_next:
+        xp -= xp_to_next
+        seviye += 1
+        xp_to_next = int(xp_to_next * 1.5)
+        max_can += 2
+        print(f"Seviye atladın! Seviye {seviye}, maks can {max_can}")
+
+def heal(m):
+    global can
+    if ENERGY <= 0:
+        print("Enerjin 0 olduğu için can artışı sağlanmıyor. Önce dinlenip enerji kazan.")
+        return
+    can = min(max_can, can + m)
+
+def has(item):
+    key = normalize(item)
+    for e in envanter:
+        if normalize(item_type(e)) == key:
+            return True
+    return False
+
+def remove(item):
+    key = normalize(item)
+    for i, e in enumerate(envanter):
+        if normalize(item_type(e)) == key:
+            envanter.pop(i)
+            return True
+    return False
+
+# -------------------------
+# Hasar hesaplama (sadece kuşanmış ekipmana göre)
+# -------------------------
+
+def oyuncu_hasar():
+    global seviye, weapon_slot, envanter
+    try:
+        if normalize(player_name) == normalize("Luthyrel"):
+            return 999
+    except Exception:
+         pass
+    base = 1.0
+
+    # Seviye ölçeklemesi
+    level_scale = 1.05 ** max(0, (seviye - 1))
+
+    # Uyumluluk: weapon_slot string ise dict'e çevir (her durumda durability garanti edilir)
+    if weapon_slot and not isinstance(weapon_slot, dict):
+        try:
+            # item_type(weapon_slot) string döndürür (ör. "kilic" veya ITEM_KILIC sabitinin değeri)
+            wk_key = item_type(weapon_slot)
+
+            # Öncelikle WEAPON_TYPES anahtarları ITEM_* sabitleri ile tanımlıysa doğrudan dene
+            maxd = WEAPON_TYPES.get(wk_key, {}).get("durability", None)
+
+            # Bulunmadıysa normalize edilmiş anahtarla dene (tolerans için)
+            if maxd is None:
+                maxd = WEAPON_TYPES.get(normalize(wk_key), {}).get("durability", None)
+
+            # Eğer hâlâ None ise güvenli bir varsayılan ata (1)
+            if maxd is None:
+                maxd = 1
+
+            # weapon_slot'ı dict formatına çevir
+            weapon_slot = {"type": wk_key, "durability": int(maxd)}
+        except Exception:
+            # Hata olursa weapon_slot'ı sıfırla (güvenlik)
+            weapon_slot = None
+
+    # Kuşanmış silah varsa tipine göre çarpanı belirle
+    if weapon_slot:
+        wk = item_type(weapon_slot)
+
+        # Temel çarpanlar
+        if wk == ITEM_BALTA or normalize(wk) == normalize(ITEM_BALTA):
+            base_mult = 2.00
+        elif wk == ITEM_KILIC or normalize(wk) == normalize(ITEM_KILIC):
+            base_mult = 2.50
+        elif wk == ITEM_EFSANE_KILIC or normalize(wk) == normalize(ITEM_EFSANE_KILIC):
+            base_mult = 3.00
+        elif wk == ITEM_YADIGAR or normalize(wk) == normalize(ITEM_YADIGAR):
+            base_mult = 3.50
+        else:
+            base_mult = 1.0
+
+        # Her upgrade +0.10 ekler
+        upgrade_level = 0
+        if isinstance(weapon_slot, dict):
+            upgrade_level = weapon_slot.get("upgrade", 0)
+
+        mult = base_mult + (0.10 * upgrade_level)
+
+        dmg = base * mult * level_scale
+        dmg = max(1, int(round(dmg)))
+
+        # Dayanıklılığı azalt ve kalan değeri göster
+        try:
+            if isinstance(weapon_slot, dict) and "durability" in weapon_slot:
+                weapon_slot["durability"] = max(0, weapon_slot["durability"] - 1)
+                maxd = WEAPON_TYPES.get(wk, {}).get("durability", WEAPON_TYPES.get(normalize(wk), {}).get("durability", weapon_slot.get("durability", 0)))
+                print(f"Kullandığın silahın kalan dayanıklılığı: {weapon_slot.get('durability', 0)}/{maxd}")
+                # Kırılma kontrolü
+                if weapon_slot.get("durability", 0) <= 0:
+                    try:
+                        print(f"{display_name(item_type(weapon_slot))} kırıldı!")
+                    except Exception:
+                        print("Silah kırıldı!")
+                    try:
+                        if weapon_slot in envanter:
+                            envanter.remove(weapon_slot)
+                    except Exception:
+                        pass
+                    weapon_slot = None
+        except Exception:
+            pass
+
+        return dmg
+
+    # Silah yoksa normal hasar
+    dmg = base * level_scale
+    return max(1, int(round(dmg)))
+# -------------------------
+# Savaş
+# -------------------------
+def savas(enemy, give_reward=True):
+    global can, altin, stats, envanter, shield_slot, weapon_slot, ENERGY
+    global fireball_saldir_counter, fireball_skill_owned, seviye
+
+    if ENERGY <= 0:
+        print("Enerjin 0 olduğu için savaşa giremezsin. Önce dinlen veya enerji kazan.")
+        return False
+    if can <= 0:
+        can = 0
+        print("Canın bitti! Oyun sona erdi.")
+        return False
+
+    enemy["mutlak_kullanildi"] = False
+    enemy["mutlak_miss"] = 0
+    enemy_guc = enemy.get('guc', 1)
+    enemy_name = enemy.get('name', 'Düşman')
+    enemy_hp = enemy.get('hp', 1)
+    enemy_xp = enemy.get('xp', 3)
+
+    print(f"\nBir {enemy_name} ile karşılaştın! Güç: {enemy_guc}    HP: {enemy_hp}")
+    hp = enemy_hp
+
+    while hp > 0:
+        # Mutlak Sıfır durumu kontrolü (düşman atak yapamazsa)
+        if enemy.get("mutlak_miss", 0) > 0:
+            print(f"{enemy_name} donmuş durumda! Saldıramıyor.")
+            enemy["mutlak_miss"] -= 1
+            skip_enemy_attack = True
+        else:
+            skip_enemy_attack = False
+
+        print(f"Can: {can} Envanter: {format_inventory_for_display()}")
+
+        # Dinamik seçenekler
+        choices = ["saldir", "kac", "envanter"]
+        if mutlak_sifir_skill_owned and not enemy.get("mutlak_kullanildi", False):
+            choices.insert(0, "mutlak")
+        if fireball_skill_owned and fireball_saldir_counter == 0:
+            choices.insert(0, "ates")
+
+        sec = input(f"Seçenekler: {', '.join(choices)}\n").strip()
+        n = normalize(sec)
+
+        # -----------------------
+        # Ateş topu kullanımı
+        # -----------------------
+        if n == "ates":
+            if not fireball_skill_owned:
+                print("Ateş topu skillin yok.")
+                continue
+            if fireball_saldir_counter > 0:
+                print(f"Ateş topu hazır değil. {fireball_saldir_counter} defa daha 'saldir' yapmalısın.")
+                continue
+            if ENERGY < FIREBALL_ENERGY_COST:
+                print(f"Yeterli enerjin yok. Ateş topu kullanmak için {FIREBALL_ENERGY_COST} enerji gerekiyor.")
+                continue
+
+            # Ateş topu hasarı: seviye ölçeklemesi ile sabit çarpan
+            level_scale = 1.05 ** max(0, (seviye - 1))
+            fireball_mult = 3.25
+            fireball_base = 8
+            dmg = max(1, int(round(fireball_base * fireball_mult * level_scale)))
+
+            # Eğer düşman Mutlak Sıfır etkisindeyse hasarı azalt
+            if enemy.get("mutlak_miss", 0) > 0 or enemy.get("mutlak_damage_reduction", 0) > 0:
+                reduction = enemy.get("mutlak_damage_reduction", 0)
+                if reduction > 0:
+                    dmg = int(dmg * (1 - reduction))
+                    print(f"Mutlak Sıfır etkisi: Hasar %{int(reduction*100)} azaltıldı!")
+                else:
+                    # genel %20 azaltma davranışı (eğer mutlak_miss varsa)
+                    dmg = max(1, int(dmg * 0.8))
+                    print("Mutlak Sıfır etkisi: Hasar %20 azaltıldı!")
+
+            print(f"Ateş topu kullandın! Hasar {dmg}")
+            hp -= dmg
+            ENERGY -= FIREBALL_ENERGY_COST
+            fireball_saldir_counter = FIREBALL_REQUIRED_SALDIRS
+
+            # Eğer düşman öldüyse ödüller ve çıkış
+            if hp <= 0:
+                print(f"{enemy_name} yenildi!")
+                consume_energy(1)
+                stats["dusman_yenildi"] = stats.get("dusman_yenildi", 0) + 1
+                check_achievements()
+                gain_xp(enemy_xp)
+                if give_reward:
+                    odul = random.choice([ITEM_BALIK, ITEM_IKSIR, ITEM_ELMA, "altin"])
+                    if odul == "altin":
+                        altin += 1
+                        print("Ödül: 1 altın")
+                    else:
+                        add_to_inventory(odul, crafted=False)
+                        try:
+                            print(f"Ödül: {display_name(odul)} eklendi")
+                        except Exception:
+                            pass
+                    for gid in list(accepted_tasks):
+                        if check_task_requirements(gid):
+                            _auto_complete_task(gid)
+                return True
+
+            # Ateş topu kullandıktan sonra düşman karşı saldırısı (eğer atak yapabiliyorsa)
+            if skip_enemy_attack:
+                print(f"{enemy_name} bu tur saldıramadı!")
+            else:
+                dmg2 = enemy_guc
+                if shield_slot and normalize(item_type(shield_slot)) == normalize(ITEM_KALKAN):
+                    shield_reduce = 1
+                    if isinstance(shield_slot, dict):
+                        shield_reduce += shield_slot.get("upgrade", 0)
+                    dmg2 = max(0, dmg2 - shield_reduce)
+                    print(f"Kalkan hasarı {shield_reduce} azalttı!")
+                elif has(ITEM_KALKAN):
+                    dmg2 = max(0, dmg2 - 1)
+                    print("Kalkan (envanter) hasarı azalttı!")
+
+                can -= dmg2
+                print(f"{enemy_name} sana {dmg2} hasar verdi.")
+                if can <= 0:
+                    can = 0
+                    print("Canın bitti! Oyun sona erdi.")
+                    return False
+
+            continue  # döngü başa döner
+
+        # -----------------------
+        # Mutlak Sıfır kullanımı
+        # -----------------------
+        if n == "mutlak":
+            if enemy.get("mutlak_kullanildi", False):
+                print("Bu düşmanda Mutlak Sıfır zaten kullanıldı.")
+                continue
+
+            if use_mutlak_sifir(enemy):
+                # use_mutlak_sifir zaten item'i kaldırır ve enemy'yi işaretler
+                print("Mutlak Sıfır uygulandı.")
+            else:
+                continue
+
+            # Mutlak Sıfır uygulandıktan sonra düşman atak kontrolü
+            if enemy.get("mutlak_miss", 0) > 0:
+                print(f"{enemy_name} bu tur saldıramadı!")
+            else:
+                dmg2 = enemy_guc
+                if shield_slot and normalize(item_type(shield_slot)) == normalize(ITEM_KALKAN):
+                    shield_reduce = 1
+                    if isinstance(shield_slot, dict):
+                        shield_reduce += shield_slot.get("upgrade", 0)
+                    dmg2 = max(0, dmg2 - shield_reduce)
+                    print(f"Kalkan hasarı {shield_reduce} azalttı!")
+                elif has(ITEM_KALKAN):
+                    dmg2 = max(0, dmg2 - 1)
+                    print("Kalkan (envanter) hasarı azalttı!")
+
+                can -= dmg2
+                print(f"{enemy_name} sana {dmg2} hasar verdi.")
+                if can <= 0:
+                    can = 0
+                    print("Canın bitti! Oyun sona erdi.")
+                    return False
+            continue
+
+        # -----------------------
+        # Normal saldırı akışı
+        # -----------------------
+        if n == "saldir":
+            dmg = oyuncu_hasar()
+            if enemy.get("mutlak_miss", 0) > 0:
+                dmg = max(1, int(dmg * 0.8))
+                print("Mutlak Sıfır etkisi: Hasar %20 azaltıldı!")
+            if enemy.get("mutlak_damage_reduction", 0) > 0:
+                reduction = enemy["mutlak_damage_reduction"]
+                dmg = int(dmg * (1 - reduction))
+                print(f"Mutlak Sıfır etkisi: Hasar %{int(reduction*100)} azaltıldı!")
+            if dmg is None:
+                dmg = 0
+            print(f"Saldırdın, hasar {dmg}")
+            hp -= dmg
+            if hp <= 0:
+                print(f"{enemy_name} yenildi!")
+                consume_energy(1)
+                stats["dusman_yenildi"] = stats.get("dusman_yenildi", 0) + 1
+                check_achievements()
+                gain_xp(enemy_xp)
+                if give_reward:
+                    odul = random.choice([ITEM_BALIK, ITEM_IKSIR, ITEM_ELMA, "altin"])
+                    if odul == "altin":
+                        altin += 1
+                        print("Ödül: 1 altın")
+                    else:
+                        add_to_inventory(odul, crafted=False)
+                        try:
+                            print(f"Ödül: {display_name(odul)} eklendi")
+                        except Exception:
+                            pass
+                    for gid in list(accepted_tasks):
+                        if check_task_requirements(gid):
+                            _auto_complete_task(gid)
+                return True
+
+            # Eğer ateş topu kullanıldıysa, 'saldir' sayısını azalt
+            if fireball_saldir_counter > 0:
+                fireball_saldir_counter -= 1
+                if fireball_saldir_counter == 0:
+                    print("Ateş topu tekrar kullanılabilir hale geldi.")
+                else:
+                    print(f"Ateş topu için {fireball_saldir_counter} defa daha 'saldir' yapmalısın.")
+
+            # düşman karşı saldırısı
+            dmg2 = enemy_guc
+            if shield_slot and normalize(item_type(shield_slot)) == normalize(ITEM_KALKAN):
+                shield_reduce = 1
+                if isinstance(shield_slot, dict):
+                    shield_reduce += shield_slot.get("upgrade", 0)
+                dmg2 = max(0, dmg2 - shield_reduce)
+                print(f"Kalkan hasarı {shield_reduce} azalttı!")
+            elif has(ITEM_KALKAN):
+                dmg2 = max(0, dmg2 - 1)
+                print("Kalkan (envanter) hasarı azalttı!")
+
+            can -= dmg2
+            print(f"{enemy_name} sana {dmg2} hasar verdi.")
+            if can <= 0:
+                can = 0
+                print("Canın bitti! Oyun sona erdi.")
+                return False
+
+        elif n == "kac":
+            if random.random() < 0.5:
+                print("Kaçmayı başardın.")
+                return "fled"
+            else:
+                print("Kaçamadın, hasar aldın.")
+                can -= enemy_guc
+                print(f"{enemy_name} sana {enemy_guc} hasar verdi.")
+                if can <= 0:
+                    can = 0
+                    print("Canın bitti! Oyun sona erdi.")
+                    return False
+
+        elif n == "envanter":
+            envanter_menu()
+        else:
+            print("Geçerli bir seçim yapmadın. Tekrar dene.")
+    return True
+
+def get_next_dungeon_floor():
+    floors_sorted = sorted(dungeon.get("floors", []), key=lambda f: f.get("id", 0))
+    for idx, f in enumerate(floors_sorted):
+        fid = f.get("id", 0)
+        if fid > highest_cleared_floor:
+            return idx
+    return None
+
+def enter_dungeon():
+    global envanter, altin, can, dungeon_completed, highest_cleared_floor, mutlak_sifir_skill_owned
+    if dungeon_completed:
+        print("Zindanı zaten bitirmişsin!")
+        return
+    if not isinstance(dungeon, dict) or not dungeon.get("floors"):
+        print("Zindan henüz oluşturulmamış veya kat yok.")
+        return
+
+    if ENERGY <= 0:
+        print("Enerjin 0 olduğu için zindana giremezsin. Önce dinlen veya enerji kazan.")
+        return
+
+    print(f"{dungeon.get('name','Zindan')} giriyorsun. Toplam kat: {len(dungeon['floors'])}")
+
+    # Orijinal: floors = sorted(dungeon["floors"], key=lambda f: f.get("id", 0))
+    # Yeni ekleme: en son tamamlanan katı atlayıp, kaldığın yerden devam etmek için listeyi döndür
+    floors_sorted = sorted(dungeon["floors"], key=lambda f: f.get("id", 0))
+    start_idx = get_next_dungeon_floor()
+    if start_idx is None:
+        # Tüm katlar tamamlanmış veya start bulunamadı; orijinal davranışa sadık kal
+        floors = floors_sorted
+    else:
+        # Döndürülmüş liste: start_idx'ten başlayıp sona, sonra başa kadar
+        floors = floors_sorted[start_idx:] + floors_sorted[:start_idx]
+
+    for floor in floors:
+        print(f"\n--- {floor.get('name','Kat')} ---")
+        enemy = floor.get("enemy", {})
+
+        ok = savas(enemy, give_reward=False)
+        if ok == "fled":
+            print("Kaçtın, zindandan çıktın.")
+            return True
+        if not ok:
+            if can <= 0:
+                can = 0
+            print("Zindanda yenildin, dışarı atıldın.")
+            return False
+
+        if can <= 0:
+            can = 0
+            print("Canın bitti! Oyun sona erdi.")
+            return False
+
+        # Ödül verme
+        r = floor.get("reward", {})
+        rtype = r.get("type")
+        if rtype == "altin":
+            altin += r.get("amount", 1)
+        elif rtype == "chest":
+            contents = r.get("contents", [])
+            # Eğer sandık içeriği belirtilmemişse varsayılan olarak "Yadigar" kılıcı ekle
+            if not contents:
+                contents = ["yadigar"]
+            for item in contents:
+                add_to_inventory(item, crafted=False)
+        elif rtype == ITEM_MUTLAK_SIFIR:
+            mutlak_sifir_skill_owned = True
+        elif rtype:
+            amount = r.get("amount", 1)
+            for _ in range(amount):
+                add_to_inventory(rtype, crafted=False)
+
+        # Ödül gösterimi (ödül verildikten hemen sonra)
+        try:
+            amount = r.get("amount", 1)
+            if rtype == "altin" or rtype == "altın":
+                print(f"Ödül: Altın +{amount}")
+            elif rtype == "chest":
+                contents = r.get("contents", [])
+                if not contents:
+                    contents = ["yadigar"]
+                # Her öğe için ayrı gösterim
+                for item in contents:
+                    name = display_name(item) if 'display_name' in globals() else str(item)
+                    print(f"Ödül: {name} +1")
+            elif rtype == ITEM_MUTLAK_SIFIR:
+                print("Ödül: Mutlak Sıfır Skilli kazandın! Savaşta 'mutlak' komutuyla kullanabilirsin.")
+            elif rtype:
+                name = display_name(rtype) if 'display_name' in globals() else str(rtype)
+                print(f"Ödül: {name} +{amount}")
+        except Exception:
+            pass
+
+        # --- Son kat kontrolü (ödül verildikten hemen sonra) ---
+        fid = floor.get("id", 0)
+        try:
+            max_floor_id = max((f.get("id", 0) for f in dungeon.get("floors", [])), default=None)
+        except Exception:
+            max_floor_id = None
+
+        if max_floor_id is not None and fid == max_floor_id:
+            dungeon_completed = True
+            highest_cleared_floor = fid
+            print("Zindanı tamamladın!")
+            return True
+
+        if fid > highest_cleared_floor:
+            highest_cleared_floor = fid
+
+        for gid in list(accepted_tasks):
+            if check_task_requirements(gid):
+                _auto_complete_task(gid)
+
+        while True:
+            try:
+                sec = input("Seçenekler: ilerle / geri / durum (İlerlemek için 'ilerle', zindandan çıkmak için 'geri')\n").strip()
+            except Exception:
+                sec = ""
+            cmd = normalize(sec)
+            if cmd in ("ilerle", "i", "devam"):
+                if ENERGY <= 0:
+                    print("Enerjin 0 olduğu için savaşa giremezsin. Önce dinlen veya enerji kazan.")
+                    while True:
+                        try:
+                            sub = input("Seçenekler: geri / durum\n").strip()
+                        except Exception:
+                            sub = ""
+                        subcmd = normalize(sub)
+                        if subcmd in ("geri", "cik", "çık", "exit"):
+                            print("Zindandan ayrıldın ve güvenli bölgeye döndün.")
+                            return True
+                        elif subcmd in ("durum", "status"):
+                            status()
+                            continue
+                        else:
+                            print("Geçersiz seçenek. Sadece 'geri' veya 'durum' yazabilirsin.")
+                            continue
+                else:
+                    break
+            elif cmd in ("geri", "cik", "çık", "exit"):
+                print("Zindandan ayrıldın ve güvenli bölgeye döndün.")
+                return True
+            elif cmd in ("durum", "status"):
+                status()
+                continue
+            else:
+                print("Geçerli bir seçim yapmadın. 'ilerle' veya 'geri' yaz.")
+                continue
+
+# -------------------------
+# Han ve Görevler
+# -------------------------
+def show_tasks():
+    if not gorevler:
+        print("\nHan: Şu anda aktif görev yok.")
+        return
+    print("\n--- Görevler ---")
+    for gid, g in sorted(gorevler.items()):
+        durum = task_status(gid)
+        if durum == "tamamlandi":
+            durum_txt = "Tamamlandı"
+        elif durum == "kabul":
+            durum_txt = "Kabul edildi"
+        else:
+            durum_txt = "Beklemede"
+        title = g.get("title", gid)
+        desc = g.get("description", "Açıklama yok")
+        reward = g.get("reward", {})
+        rtxt = f"{reward.get('amount', 1)} {reward.get('type', 'altin')}" if reward else "Yok"
+        print(f"{gid}: {title} - {durum_txt} - Ödül: {rtxt}")
+        print(f"  {desc}")
+    print("-----------------")
+
+def accept_task(gid):
+    if gid in tamamlanan:
+        print("Bu görev zaten tamamlanmış ve tekrar yapılamaz.")
+        return
+    if gid not in gorevler:
+        print("Böyle bir görev yok.")
+        return
+    if gid in accepted_tasks:
+        print("Bu görevi zaten kabul ettin.")
+        return
+
+    start_counts = count_items()
+    accepted_tasks[gid] = {"start_counts": start_counts}
+    print(f"'{gorevler[gid].get('title', gid)}' görevini kabul ettin.")
+
+def complete_task(gid):
+    if gid not in gorevler:
+        print("Böyle bir görev yok.")
+        return
+    if gid in tamamlanan:
+        print("Bu görev zaten tamamlanmış.")
+        return
+    if gid not in accepted_tasks:
+        print("Bu görevi önce kabul etmelisin.")
+        return
+
+    if not check_task_requirements(gid):
+        print("Görev gereksinimleri henüz karşılanmadı.")
+        return
+
+    _auto_complete_task(gid)
+
+def _auto_complete_task(gid):
+    if gid in tamamlanan:
+        return
+    g = gorevler.get(gid)
+    if not g:
+        return
+    req = g.get("requirements", {})
+    item_reqs = req.get("item", {}) if isinstance(req, dict) else {}
+    if item_reqs:
+        snapshot = accepted_tasks.get(gid, {}).get("start_counts", {})
+        inv_counts = count_items()
+        for item_key, needed in item_reqs.items():
+            key_norm = normalize(item_key)
+            start = snapshot.get(key_norm, 0)
+            cur = inv_counts.get(key_norm, 0)
+            collected_since_accept = cur - start
+            to_consume = needed
+            for _ in range(to_consume):
+                removed = remove_from_inventory(item_key)
+                if not removed:
+                    break
+
+    reward = g.get("reward", {})
+    rtype = reward.get("type")
+    amount = reward.get("amount", 1)
+    if rtype == "altin":
+        global altin
+        altin += amount
+        print(f"Ödül: {amount} altın kazandın.")
+    elif rtype:
+        for _ in range(amount):
+            add_to_inventory(rtype, crafted=False)
+        print(f"Ödül: {display_name(rtype)} x{amount} envantere eklendi.")
+    tamamlanan.append(gid)
+    if gid in accepted_tasks:
+        del accepted_tasks[gid]
+    gain_xp(g.get("xp", 0))
+    print(f"Görev '{g.get('title', gid)}' tamamlandı.")
+
+def enter_inn():
+    while True:
+        print("\n--- Han ---")
+        print("Seçenekler: gorevler (1) / dinlen (2) / geri (3) / incele <gorev_id> / kabul <gorev_id>")
+        sec = input("Ne yapmak istersin? ").strip()
+        if not sec:
+            continue
+        parts = sec.split()
+        cmd = normalize(parts[0])
+        arg = " ".join(parts[1:]).strip() if len(parts) > 1 else ""
+
+        if cmd in ("cik", "geri", "exit", "3"):
+            print("Handan ayrıldın.")
+            return
+        if cmd in ("gorevler", "1"):
+            show_tasks()
+            continue
+        if cmd == "dinlen" or cmd == "2":
+            gained = restore_energy(100)
+            if gained > 0:
+                print(f"Dinlendin. Enerji +{gained}.")
+            else:
+                print("Enerjin zaten dolu.")
+            continue
+        if cmd in ("incele", "incele_gorev"):
+            if not arg:
+                print("Hangi görevi incelemek istiyorsun? (ör: incele gorev1)")
+                continue
+            gid = arg
+            if gid not in gorevler:
+                print("Böyle bir görev yok.")
+                continue
+            g = gorevler[gid]
+            print(f"\n{gid} - {g.get('title','Görev')}")
+            print(g.get("description","Açıklama yok"))
+            continue
+        if cmd in ("kabul", "accept"):
+            if not arg:
+                print("Hangi görevi kabul etmek istiyorsun? (ör: kabul gorev1)")
+                continue
+            accept_task(arg)
+            continue
+        print("Geçerli bir komut yazmadın. Örnek: gorevler / dinlen / cik / incele gorev1 / kabul gorev1")
+# -------------------------
+# Crafting
+# -------------------------
+RECIPES = {
+    ITEM_BALTA: [ITEM_ODUN, ITEM_TAS],
+    ITEM_KILIC: [ITEM_BALTA, ITEM_DEMIR],
+    ITEM_EFSANE_KILIC: [ITEM_KILIC, ITEM_ELMAS, ITEM_ODUN],
+    ITEM_TAS_KAZMA: [ITEM_ODUN, ITEM_TAS],
+    ITEM_DEMIR_KAZMA: [ITEM_DEMIR, ITEM_ODUN],
+    ITEM_ELMAS_KAZMA: [ITEM_ELMAS, ITEM_ODUN]
+}
+
+def has_required_items(recipe):
+    needed = {}
+    for r in recipe:
+        key = normalize(r)
+        needed[key] = needed.get(key, 0) + 1
+    inv_counts = count_items()
+    missing = {}
+    for k, cnt in needed.items():
+        have = inv_counts.get(k, 0)
+        if have < cnt:
+            missing[k] = cnt - have
+    return missing
+
+def remove_required_items(recipe):
+    removed = []
+    for r in recipe:
+        key = normalize(r)
+        for e in list(envanter):
+            if normalize(item_type(e)) == key:
+                removed.append(e)
+                try:
+                    envanter.remove(e)
+                except ValueError:
+                    pass
+                break
+    return removed
+
+def craft_menu():
+    global last_craft, stats
+    while True:
+        print("\n--- Crafting ---")
+        recipe_keys = list(RECIPES.keys())
+        for idx, out in enumerate(recipe_keys, start=1):
+            ins = RECIPES[out]
+            print(f"{display_name(out)} ({idx}) - {', '.join(display_name(i) for i in ins)}")
+        print("Komutlar: yap <isim> / geri / geri_al (son craft'ı geri al)")
+        sec = input().strip()
+        if not sec:
+            continue
+        parts = sec.split()
+        cmd_raw = parts[0]
+        cmd = normalize(cmd_raw)
+        rest = parts[1:] if len(parts) > 1 else []
+        arg_raw = " ".join(rest).strip() if rest else ""
+
+        if cmd == normalize(CMD_GERI):
+            clear_screen()
+            return
+
+        if cmd in (normalize(CMD_GERI_AL), "gerial"):
+            if last_craft:
+                product, materials, category = last_craft
+                if category == "envanter":
+                    if remove(product):
+                        for m in materials:
+                            envanter.append(m)
+                        print(f"Son craft geri alındı: {display_name(product)} kaldırıldı, malzemeler geri verildi.")
+                        last_craft = None
+                    else:
+                        print("Geri alma başarısız: ürün envanterde bulunamadı.")
+                elif category == "kazma":
+                    found = None
+                    for k in kazmalar:
+                        if normalize(k["type"]) == normalize(product):
+                            found = k
+                            break
+                    if found:
+                        try:
+                            kazmalar.remove(found)
+                            for m in materials:
+                                envanter.append(m)
+                            print(f"Son craft geri alındı: {display_name(product)} kaldırıldı, malzemeler geri verildi.")
+                            last_craft = None
+                        except ValueError:
+                            print("Geri alma başarısız: ürün bulunamadı.")
+                    else:
+                        print("Geri alma başarısız: ürün bulunamadı.")
+                elif category == "olta":
+                    found = None
+                    for r in oltalar:
+                        if normalize(r["type"]) == normalize(product):
+                            found = r
+                            break
+                    if found:
+                        try:
+                            oltalar.remove(found)
+                            for m in materials:
+                                envanter.append(m)
+                            print(f"Son craft geri alındı: {display_name(product)} kaldırıldı, malzemeler geri verildi.")
+                            last_craft = None
+                        except ValueError:
+                            print("Geri alma başarısız: ürün bulunamadı.")
+                    else:
+                        print("Geri alma başarısız: ürün bulunamadı.")
+                else:
+                    print("Geri alınacak son craft yok.")
+            else:
+                print("Geri alınacak son craft yok.")
+            continue
+
+        if cmd in (normalize(CMD_YAP), "craft", "uret"):
+            if not arg_raw:
+                print("Ne yapmak istediğini yaz (ör: 'yap kilic' veya 'yap 2').")
+                continue
+
+            matched = None
+            if arg_raw.isdigit():
+                idx = int(arg_raw) - 1
+                recipe_keys = list(RECIPES.keys())
+                if 0 <= idx < len(recipe_keys):
+                    matched = recipe_keys[idx]
+                else:
+                    print("Geçersiz numara.")
+                    continue
+            else:
+                for key in RECIPES.keys():
+                    if normalize(key) == normalize(arg_raw) or normalize(display_name(key)) == normalize(arg_raw):
+                        matched = key
+                        break
+                if not matched:
+                    if normalize(arg_raw) in ("tas_kazma", "taskazma", "tas kazma", "tas-kazma"):
+                        matched = ITEM_TAS_KAZMA
+                    elif normalize(arg_raw) in ("demir_kazma", "demirkazma", "demir kazma"):
+                        matched = ITEM_DEMIR_KAZMA
+                    elif normalize(arg_raw) in ("elmas_kazma", "elmaskazma", "elmas kazma"):
+                        matched = ITEM_ELMAS_KAZMA
+                    elif normalize(arg_raw) in ("efsane", "efsanekilic", "efsane_kilic"):
+                        matched = ITEM_EFSANE_KILIC
+
+            if not matched:
+                print("Tarif yok. Lütfen tarif adını doğru yaz veya 'geri' ile çık.")
+                continue
+
+            needed = RECIPES[matched]
+            missing = has_required_items(needed)
+            stats["craft_deneme"] += 1
+            if missing:
+                eksikler = []
+                for k, cnt in missing.items():
+                    eksikler.append(f"{k} x{cnt}" if cnt > 1 else k)
+                print("Gerekli malzemeler eksik:", ", ".join(eksikler))
+                continue
+            print(f"{display_name(matched)} üretmek için şu malzemeler harcanacak: {', '.join(display_name(i) for i in needed)}")
+            confirm = input("Emin misin (evet/hayir) ?\n").strip()
+            if normalize(confirm) not in ("evet", "e", "yes", "y"):
+                print("İşlem iptal edildi.")
+                continue
+            removed = remove_required_items(needed)
+            if normalize(matched) in (normalize(ITEM_TAS_KAZMA), normalize(ITEM_DEMIR_KAZMA), normalize(ITEM_ELMAS_KAZMA)):
+                info = KAZMA_TYPES.get(normalize(matched), None)
+                dur = info["durability"] if info else 8
+                kazmalar.append({"type": matched, "durability": dur})
+                last_craft = (matched, removed, "kazma")
+                stats["craft_basari"] += 1
+                print(f"{display_name(matched)} üretildi ve kazmalarına eklendi.")
+                check_achievements()
+                input("Devam etmek için Enter'a bas...")
+                return
+            else:
+                # normal envanter ürünü
+                add_to_inventory(matched, crafted=True)
+                last_craft = (matched, removed, "envanter")
+                stats["craft_basari"] += 1
+                print(f"{display_name(matched)} üretildi.")
+                check_achievements()
+                input("Devam etmek için Enter'a bas...")
+                return
+
+        print("Geçerli bir komut yazmadın. Örnek 'yap <isim>' / 'yap 1' / 'geri' / 'geri_al'")
+
+# -------------------------
+# Yardımcı: kullanıcıdan gelen 'İsim xadet' formatını ayrıştır
+# -------------------------
+def parse_display_arg(arg):
+    if not arg:
+        return None, None
+    parts = arg.rsplit(' x', 1)
+    if len(parts) == 2 and parts[1].isdigit():
+        name = parts[0].strip()
+        try:
+            count = int(parts[1])
+            if count < 1:
+                return None, None
+            return name, count
+        except:
+            return None, None
+    return None, None
+
+def extract_rod_type_from_name(name_part):
+    if not name_part:
+        return None
+    n = normalize(name_part)
+    for t in ROD_TIERS:
+        if t in n:
+            return t
+    return None
+
+def extract_kazma_type_from_name(name_part):
+    if not name_part:
+        return None
+    n = normalize(name_part)
+    if "tas" in n and "kazma" in n:
+        return ITEM_TAS_KAZMA
+    if "demir" in n and "kazma" in n:
+        return ITEM_DEMIR_KAZMA
+    if "elmas" in n and "kazma" in n:
+        return ITEM_ELMAS_KAZMA
+    if n == "tas":
+        return ITEM_TAS_KAZMA
+    if n == "demir":
+        return ITEM_DEMIR_KAZMA
+    if n == "elmas":
+        return ITEM_ELMAS_KAZMA
+    return None
+
+# -------------------------
+# Envanter menüsü
+# -------------------------
+def envanter_menu():
+    global can, max_can, weapon_slot, shield_slot, stats, last_craft, equipped_rod, equipped_kazma
+    while True:
+        print("\n--- Envanter ---")
+        if not envanter and not oltalar and not kazmalar:
+            print("Envanterin boş. []")
+            print("Geri dönmek için 'geri' yaz.")
+            cmd = input().strip()
+            if normalize(cmd) == CMD_GERI:
+                clear_screen()
+                return
+            else:
+                continue
+
+        # Eşyalar: (silah, olta, kazma hariç) — komutta yazdığımız anahtar biçiminde gösterilecek (ör. odun, tas)
+        inv_counts = count_items()
+        inv_display_parts = []
+
+        # Silah anahtarları
+        weapon_keys = {
+            normalize(ITEM_KILIC),
+            normalize(ITEM_BALTA),
+            normalize(ITEM_EFSANE_KILIC),
+            normalize(ITEM_YADIGAR)
+        }
+        # Kazma anahtarları
+        kazma_keys = set(normalize(k) for k in KAZMA_ORDER)
+        # Oltalar anahtarları (örnek: "basit_olta")
+        rod_keys = set(normalize(f"{t}_olta") for t in ROD_TIERS)
+
+        for key, qty in sorted(inv_counts.items()):
+            if key in weapon_keys or key in kazma_keys or key in rod_keys:
+                continue
+            # Komut biçiminde anahtar gösterimi
+            inv_display_parts.append(f"{key} x{qty}")
+
+        if inv_display_parts:
+            print("Eşyalar:", ", ".join(inv_display_parts))
+        else:
+            print("Eşyalar: []")
+            # Detaylı listeyi sadece normal eşyalar için göster (komut biçiminde)
+            any_item = False
+            for e in envanter:
+                t = item_type(e)
+                t_norm = normalize(t)
+                if t_norm in weapon_keys or t_norm in kazma_keys or t_norm in rod_keys:
+                    continue
+                any_item = True
+                tag = "(craft)" if isinstance(e, dict) and e.get("crafted") else "(ödül)" if isinstance(e, dict) else ""
+                tag = f" {tag}" if tag else ""
+                print(f"- {t_norm}{tag}")
+            if not any_item:
+                print("  (Boş)")
+
+        # Oltaları da göster (özet) — komut biçiminde (ör. basit_olta x1)
+        if oltalar or equipped_rod:
+            print("Oltalar:", format_rods_for_display())
+        else:
+            print("Oltalar: Yok")
+
+        # Silahlar: (envanterdeki silahlar ve kuşanmış silah) — komut biçiminde
+        inv_counts_full = count_items()
+        weapon_display_parts = []
+        present_weapon_keys = set()
+        for key, qty in sorted(inv_counts_full.items()):
+            if key in weapon_keys:
+                weapon_display_parts.append(f"{key} x{qty}")
+                present_weapon_keys.add(key)
+        if weapon_slot:
+            wk = normalize(item_type(weapon_slot))
+            if wk not in present_weapon_keys:
+                weapon_display_parts.append(f"{wk} (kuşanmış)")
+        if weapon_display_parts:
+            print("Silahlar:", ", ".join(weapon_display_parts))
+        else:
+            print("Silahlar: Yok")
+
+        # Kazmaları da göster (özet) — komut biçiminde (ör. tas_kazma x1)
+        kaz_counts = count_kazmas()
+        if kaz_counts:
+            kaz_parts = []
+            for key, qty in sorted(kaz_counts.items()):
+                pretty = key if key.endswith("_kazma") else f"{key}_kazma"
+                kaz_parts.append(f"{pretty} x{qty}")
+            print("Kazmalar:", ", ".join(kaz_parts))
+        else:
+            print("Kazmalar: Yok")
+
+        print("Komutlar: incele <isim xadet> / kusan <isim xadet> / cikar <isim xadet> / ye <isim xadet> / ic <isim xadet> / kullan <isim xadet> / basarim / geri")
+        sec = input().strip()
+        if not sec:
+            continue
+        parts = sec.split()
+        cmd = normalize(parts[0])
+        rest = parts[1:] if len(parts) > 1 else []
+        arg = " ".join(rest).strip() if rest else ""
+
+        if cmd == CMD_GERI:
+            clear_screen()
+            return
+
+        if cmd == CMD_BASARIM:
+            show_achievements()
+            input("Devam etmek için Enter'a bas...")
+            continue
+
+        # İncele komutu
+        if cmd == normalize(CMD_INCELE):
+            if not arg:
+                print("İnceleyeceğin eşyayı 'İsim xadet' formatında yaz. Örnek: 'balta x1' veya 'basit_olta x1'")
+                continue
+            name_part, cnt = parse_display_arg(arg)
+            if not name_part:
+                print("Lütfen eşyayı 'İsim xadet' formatında yaz. Örnek: 'balta x1' veya 'basit_olta x1'")
+                continue
+            # önce normal envanter
+            found_item = None
+            found = None
+            for it in envanter:
+                t = item_type(it)
+                if normalize(item_type(it)) == normalize(name_part):
+                    found_item = it
+                    break
+            if found_item:
+                key = normalize(found_item)
+                display = display_name(found_item)
+                if key == normalize(ITEM_BALIK):
+                    print("Balık +1 Can ekler. ('ye balik x1' ile yiyebilirsin)")
+                elif key == normalize(ITEM_ELMA):
+                    print("Elma +1 Can ekler. ('ye elma x1' ile yiyebilirsin)")
+                elif key == normalize(ITEM_IKSIR):
+                    print("İksir canı tamamen doldurur. ('ic iksir x1' ile kullanabilirsin)")
+                elif key == normalize(ITEM_KALKAN):
+                    print("Kalkan saldırılarda hasarı -1 azaltır. ('kusan kalkan x1' ile kuşanabilirsin)")
+                elif key == normalize(ITEM_BALTA):
+                    print("Balta temel saldırıyı 2 kat artırır. ('kusan balta x1' ile kuşanabilirsin)")
+                elif key == normalize(ITEM_KILIC):
+                    print("Kılıç temel saldırıyı 2,5 kat artırır. ('kusan kilic x1' ile kuşanabilirsin)")
+                elif key == normalize(ITEM_EFSANE_KILIC):
+                    print("Efsane Kılıç temel saldırıyı 3 kat artırır. ('kusan efsane_kilic x1' ile kuşanabilirsin)")
+                elif key == normalize(ITEM_YADIGAR):
+                    print("Yadigar temel saldırıyı 3,5 kat artırır. ('kusan yadigar x1' ile kuşanabilirsin.")
+                elif key in (normalize(ITEM_ODUN), normalize(ITEM_TAS), normalize(ITEM_DEMIR), normalize(ITEM_ELMAS)):
+                    print(f"{display} Hammaddeler, craft için kullanılır.")
+                elif key == normalize(ITEM_ANAHTAR):
+                    print("Anahtar kilitli kapıları açar.")
+                else:
+                    print(f"{display} Bilinmeyen eşya.")
+                continue
+            # oltalar için inceleme
+            rod_type = extract_rod_type_from_name(name_part)
+            if rod_type:
+                found_rod = None
+                for r in oltalar:
+                    if normalize(r["type"]) == normalize(rod_type):
+                        found_rod = r
+                        break
+                if not found_rod and equipped_rod and normalize(equipped_rod["type"]) == normalize(rod_type):
+                    found_rod = equipped_rod
+                if found_rod:
+                    print(f"Olta({rod_type.capitalize()}) - Dayanıklılık: {found_rod['durability']}, Quality: {found_rod['quality']}")
+                else:
+                    print("Envanterinde böyle bir olta yok.")
+                continue
+            # kazma için inceleme
+            kaz_type = extract_kazma_type_from_name(name_part)
+            if kaz_type:
+                found_k = None
+                for k in kazmalar:
+                    if normalize(k["type"]) == normalize(kaz_type):
+                        found_k = k
+                        break
+                if not found_k and equipped_kazma and normalize(equipped_kazma["type"]) == normalize(kaz_type):
+                    found_k = equipped_kazma
+                if found_k:
+                    print(f"{display_name(found_k.get('type', ''))} - Dayanıklılık: {found_k.get('durability', 0)}")
+                else:
+                    print("Envanterinde böyle bir kazma yok.")
+                continue
+
+            print("Envanterinde böyle bir eşya yok.")
+            continue
+
+        # kuşanma komutu: 'İsim xN' formatı beklenir; oltalar ve kazmalar da kuşanılabilir
+        if cmd in (normalize(CMD_KUSAN), "kusun", "kusandir", "kusandim"):
+            if not arg:
+                print("Kuşanmak istediğin eşyayı 'İsim xadet' formatında yaz. Örneğin: 'balta x1' veya 'basit_olta x1'")
+                continue
+
+            name_part, cnt = parse_display_arg(arg)
+            if not name_part:
+                print("Lütfen 'İsim xadet' formatında yaz. Örneğin: 'balta x1' veya 'basit_olta x1'")
+                continue
+
+            # Önce normal envanterde silah / kalkan ara
+            found = None
+            for it in envanter:
+                if normalize(item_type(it)) == normalize(name_part):
+                    found = it
+                    break
+
+            if found:
+                k = normalize(item_type(found))
+
+                # Silah kuşanma
+                if k in (normalize(ITEM_KILIC), normalize(ITEM_BALTA), normalize(ITEM_EFSANE_KILIC), normalize(ITEM_YADIGAR)):
+                    if weapon_slot and normalize(item_type(weapon_slot)) == k:
+                        print("Bu silah zaten kuşanılmış.")
+                    else:
+                        weapon_slot = found
+                        print(f"{display_name(item_type(found))} kuşandın.")
+                    continue
+
+                # Kalkan kuşanma
+                elif k == normalize(ITEM_KALKAN):
+                    if shield_slot and normalize(item_type(shield_slot)) == k:
+                        print("Bu kalkan zaten kuşanılmış.")
+                    else:
+                        shield_slot = found
+                        print(f"{display_name(item_type(found))} kuşandın.")
+                    continue
+
+                else:
+                    print("Bu eşyayı kuşanamazsın.")
+                    continue
+
+            # Olta kuşanma
+            rod_type = extract_rod_type_from_name(name_part)
+            if rod_type:
+                found_rod = None
+                for r in oltalar:
+                    if normalize(r["type"]) == normalize(rod_type):
+                        found_rod = r
+                        break
+                if not found_rod and equipped_rod and normalize(equipped_rod["type"]) == normalize(rod_type):
+                    found_rod = equipped_rod
+                if not found_rod:
+                    print("Envanterinde böyle bir olta yok.")
+                    continue
+
+                equipped_rod = found_rod
+                print(f"{display_rod(found_rod)} kuşandın.")
+                continue
+
+            # Kazma kuşanma
+            kaz_type = extract_kazma_type_from_name(name_part)
+            if kaz_type:
+                found_k = None
+                for k in kazmalar:
+                    if normalize(k["type"]) == normalize(kaz_type):
+                        found_k = k
+                        break
+                if not found_k and equipped_kazma and normalize(equipped_kazma["type"]) == normalize(kaz_type):
+                    found_k = equipped_kazma
+                if not found_k:
+                    print("Envanterinde böyle bir kazma yok.")
+                    continue
+
+                equipped_kazma = found_k
+                print(f"{display_kazma(found_k)} kuşandın.")
+                continue
+
+            print("Envanterinde böyle bir eşya yok.")
+            continue
+
+        # çıkar komutu: hem envanter hem oltalar/kazmalar için
+        if cmd in ("cikar", "cikart"):
+            if not arg:
+                print("Çıkarmak istediğin eşyayı 'İsim xadet' formatında yaz. Örneğin: 'balta x1' veya 'basit_olta x1'")
+                continue
+
+            name_part, cnt = parse_display_arg(arg)
+            if not name_part:
+                print("Lütfen 'İsim xadet' formatında yaz. Örneğin: 'balta x1'")
+                continue
+            # Silah
+            if weapon_slot and normalize(item_type(weapon_slot)) == normalize(name_part):
+                print(f"{display_name(item_type(weapon_slot))} kuşanmış halden çıkarıldı.")
+                weapon_slot = None
+                continue
+            # Kalkan
+            if shield_slot and normalize(item_type(shield_slot)) == normalize(name_part):
+                print(f"{display_name(item_type(shield_slot))} kuşanmış halden çıkarıldı.")
+                shield_slot = None
+                continue
+            # Olta
+            rod_type = extract_rod_type_from_name(name_part)
+            if rod_type and equipped_rod and normalize(equipped_rod.get("type", "")) == normalize(rod_type):
+                print(f"{display_rod(equipped_rod)} kuşanmış halden çıkarıldı.")
+                equipped_rod = None
+                continue
+            # Kazma: benzer mantık
+            kaz_type = extract_kazma_type_from_name(name_part)
+            if kaz_type and equipped_kazma and normalize(equipped_kazma.get("type", "")) == normalize(kaz_type):
+                print(f"{display_kazma(equipped_kazma)} kuşanmış halden çıkarıldı.")
+                equipped_kazma = None
+                continue
+
+            if remove(name_part):
+                if weapon_slot and normalize(item_type(weapon_slot)) == normalize(name_part):
+                    weapon_slot = None
+                if shield_slot and normalize(item_type(shield_slot)) == normalize(name_part):
+                    shield_slot = None
+                print(f"{display_name(name_part)} envanterden çıkarıldı.")
+                continue
+
+            # ---------- 3) Oltalar için (kalıcı silme) ----------
+            if rod_type:
+                removed_count = 0
+                for _ in range(cnt):
+                    found_rod = None
+                    for r in oltalar:
+                        if normalize(r.get("type", "")) == normalize(rod_type):
+                            found_rod = r
+                            break
+                    if found_rod:
+                        # Eğer bu found_rod şu an kuşanmış nesne ise önce unequip et (ek güvenlik)
+                        if equipped_rod is found_rod:
+                            equipped_rod = None
+                        oltalar.remove(found_rod)
+                        removed_count += 1
+                    else:
+                        break
+                if removed_count == 0:
+                    print("Envanterinde böyle bir olta yok.")
+                else:
+                    print(f"{removed_count} adet Olta({rod_type.capitalize()}) kaldırıldı.")
+                continue
+
+            # ---------- 4) Kazmalar için (kalıcı silme) ----------
+            if kaz_type:
+                removed_count = 0
+                for _ in range(cnt):
+                    found_k = None
+                    for k in kazmalar:
+                        if normalize(k.get("type", "")) == normalize(kaz_type):
+                            found_k = k
+                            break
+                    if found_k:
+                        if equipped_kazma is found_k:
+                            equipped_kazma = None
+                        kazmalar.remove(found_k)
+                        removed_count += 1
+                    else:
+                        break
+                if removed_count == 0:
+                    print("Envanterinde böyle bir kazma yok.")
+                else:
+                    print(f"{removed_count} adet {display_name(kaz_type)} kaldırıldı.")
+                continue
+
+            print("Envanterinde böyle bir eşya yok.")
+            continue
+
+        # Çoklu komut kullanımı (ye)
+        if cmd == normalize(CMD_YE):
+            if ENERGY <= 0:
+                print("Enerjin 0 olduğu için yiyecek kullanamazsın. Önce dinlenip enerji kazan.")
+                continue
+
+            if not arg:
+                print("Hangi eşyayı yemek istediğini 'İsim xadet' formatında yaz. Örnek 'Elma x2' veya 'Balık x1'")
+                continue
+            name_part, adet = parse_display_arg(arg)
+            if not name_part:
+                print("Lütfen 'İsim xadet' formatında yaz. Örnek: 'Elma x2'")
+                continue
+            available = [it for it in envanter if normalize(item_type(it)) == normalize(name_part)]
+            if not available:
+                print("Envanterinde böyle bir eşya yok.")
+                continue
+            key = normalize(item_type(available[0]))   # DÜZELTME: available[0] dict olduğu için item_type ile string alıyoruz
+            if key not in (normalize(ITEM_BALIK), normalize(ITEM_ELMA)):
+                print("Bunu yiyemezsin.")
+                continue
+
+            before_can = can
+            eaten = 0
+            for _ in range(adet):
+                if ENERGY <= 0:
+                    break
+
+                found = None
+                for it in envanter:
+                    if normalize(item_type(it)) == key:
+                        found = it
+                        break
+                if not found:
+                    break
+
+                if can < max_can:
+                    can = min(max_can, can + 1)
+                    remove(item_type(found))   # DÜZELTME: dict yerine tip string gönderiyoruz
+                    eaten += 1
+                    if key == normalize(ITEM_BALIK):
+                        stats["balik"] = stats.get("balik", 0) + 1
+                        check_achievements()
+                else:
+                    # can doluysa artık döngü devam etmez; ek mesaj yazılmıyor
+                    break
+
+                if can > max_can:
+                    can = max_can
+
+            # --- SADECE ÖZET ÇIKTI ---
+            hp_added = can - before_can
+            item_display_lower = display_name(item_type(available[0])).lower()
+            print(f"{eaten} adet {item_display_lower} yedin.")
+            print(f"+{hp_added} Can eklendi. Can {can}/{max_can}")
+            continue
+
+        # Tekli komut kullanımı
+        if cmd == normalize(CMD_IC):
+            if ENERGY <= 0:
+                print("Enerjin 0 olduğu için içecek kullanamazsın. Önce dinlenip enerji kazan.")
+                continue
+
+            if not arg:
+                print("Hangi eşyayı içmek istediğini 'İsim xadet' formatında yaz. Örnek: 'iksir x1'")
+                continue
+            name_part, cnt = parse_display_arg(arg)
+            if not name_part:
+                print("Lütfen 'İsim xadet' formatında yaz. Örnek: 'iksir x1'")
+                continue
+            found = None
+            for it in envanter:
+                t = item_type(it)
+                if normalize(item_type(it)) == normalize(name_part):
+                    found = it
+                    break
+            if not found:
+                print("Envanterinde böyle bir eşya yok.")
+                continue
+            key = normalize(item_type(found))
+            if key == normalize(ITEM_IKSIR):
+                if can >= max_can:
+                    print("Canın zaten dolu.")
+                    continue
+                if remove(found):
+                    can = max_can
+                    print("İksiri içtin. Can tamamen doldu.")
+                else:
+                    print("İksir yok.")
+                continue
+            print("Bunu içemezsin.")
+            continue
+
+        if cmd == normalize(CMD_KULLAN):
+            if not arg:
+                print("Hangi eşyayı kullanmak istediğini 'İsim xadet' formatında yaz. Örnek: 'balta x1' veya 'basit_olta x1'")
+                continue
+            name_part, cnt = parse_display_arg(arg)
+            if not name_part:
+                print("Lütfen 'İsim xadet' formatında yaz. Örnek: 'balta x1'")
+                continue
+            found = None
+            for it in envanter:
+                t = item_type(it)
+                if normalize(item_type(it)) == normalize(name_part):
+                    found = it
+                    break
+            if found:
+                key = normalize(item_type(found))
+                if key in (normalize(ITEM_KILIC), normalize(ITEM_BALTA), normalize(ITEM_EFSANE_KILIC)):
+                    if weapon_slot and normalize(weapon_slot) == key:
+                        print("Bu silah zaten kuşanılmış.")
+                    else:
+                        weapon_slot = found
+                        print(f"{display_name(found)} kuşandın.")
+                elif key == normalize(ITEM_KALKAN):
+                    if shield_slot and normalize(shield_slot) == key:
+                        print("Bu kalkan zaten kuşanılmış.")
+                    else:
+                        shield_slot = found
+                        print(f"{display_name(found)} kuşandın.")
+                else:
+                    print("Bunu kullanamazsın.")
+                continue
+            # oltalar için kullan = kuşan
+            rod_type = extract_rod_type_from_name(name_part)
+            if rod_type:
+                found_rod = None
+                for r in oltalar:
+                    if normalize(r["type"]) == normalize(rod_type):
+                        found_rod = r
+                        break
+                if not found_rod and equipped_rod and normalize(equipped_rod["type"]) == normalize(rod_type):
+                    found_rod = equipped_rod
+                if not found_rod:
+                    print("Envanterinde böyle bir olta yok.")
+                    continue
+                equipped_rod = found_rod
+                print(f"{display_rod(found_rod)} kuşandın.")
+                continue
+            # kazma için kullan = kuşan
+            kaz_type = extract_kazma_type_from_name(name_part)
+            if kaz_type:
+                found_k = None
+                for k in kazmalar:
+                    if normalize(k["type"]) == normalize(kaz_type):
+                        found_k = k
+                        break
+                if not found_k and equipped_kazma and normalize(equipped_kazma["type"]) == normalize(kaz_type):
+                    found_k = equipped_kazma
+                if not found_k:
+                    print("Envanterinde böyle bir kazma yok.")
+                    continue
+                equipped_kazma = found_k
+                print(f"{display_kazma(found_k)} kuşandın.")
+                continue
+
+            print("Envanterinde böyle bir eşya yok.")
+            continue
+
+        print("Geçerli bir komut yazmadın. Örneğin: 'incele balta x1' / 'kusan basit_olta x1' / 'cikar basit_olta x1' / 'ye elma x2' / 'ic iksir x1' / 'basarim' / 'geri'")
+
+# -------------------------
+# Bölgeler
+# -------------------------
+def dere():
+    global equipped_rod
+    clear_screen()
+    print("\n--- Dere ---")
+    while True:
+        print("Seçenekler: balik (1) / ara (2) / topla (3) / geri (4) / envanter (5)")
+        raw = input().strip()
+        if raw.isdigit():
+            idx = int(raw) - 1
+            mapping = {0: ITEM_BALIK, 1: "ara", 2: "topla", 3: CMD_GERI, 4: "envanter"}
+            choice = mapping.get(idx, None)
+            if not choice:
+                print("Geçersiz komut yazdın."); continue
+        else:
+            n = normalize(raw)
+            if n == normalize(ITEM_BALIK) or n == "1":
+                choice = ITEM_BALIK
+            elif n == "ara" or n == "2":
+                choice = "ara"
+            elif n == "topla" or n == "3":
+                choice = "topla"
+            elif n == CMD_GERI or n == "4":
+                choice = CMD_GERI
+            elif n == "envanter" or n == "5":
+                choice = "envanter"
+            else:
+                print("Geçersiz komut yazdın."); continue
+
+        if choice == ITEM_BALIK:
+            rod = equipped_rod
+            if not rod:
+                print("Hiçbir olta kuşanmış değil. Balık tutmak için önce bir olta kuşan. Topla kısmından olta elde edebilirsin. (ör: 'kusan basit_olta x1').")
+            else:
+                if not consume_energy(1):
+                    print("Yeterli enerjin yok. Balık tutmak için dinlen veya enerji kazan.")
+                else:
+                    fish_count, ok = use_rod_for_fishing(rod)
+                    if ok and fish_count > 0:
+                        for _ in range(fish_count):
+                            add_to_inventory(ITEM_BALIK, crafted=False)
+                        stats["balik"] = stats.get("balik", 0) + fish_count
+                        print(f"{fish_count} adet Balık tuttun!")
+
+                        # Olta varsa kalan dayanıklılığı göster
+                        try:
+                            cur = rod.get("durability", None)
+                            rod_type = normalize(rod.get("type", "")) if isinstance(rod, dict) else ""
+                            maxd = RODS.get(rod_type, {}).get("durability", None)
+                            if cur is None:
+                                print("Oltanın dayanıklılığı bilinmiyor.")
+                            else:
+                                if maxd is not None:
+                                    print(f"Oltanın kalan dayanıklılığı: {cur}/{maxd}")
+                                else:
+                                    print(f"Oltanın kalan dayanıklılığı: {cur}")
+                        except Exception:
+                            print("Oltanın kalan dayanıklılığı gösterilemedi.")
+                    else:
+                        print("Balık tutamadın.")
+                        if rod.get("durability", 0) <= 0:
+                            try:
+                                if rod in oltalar:
+                                    oltalar.remove(rod)
+                                elif equipped_rod is rod:
+                                    equipped_rod = None
+                            except Exception:
+                                pass
+                            print(f"{normalize(rod.get('type','olta'))}_olta kırıldı.")
+
+        elif choice == "ara":
+            if ENERGY <= 0:
+                print("Enerjin 0 olduğu için suyu karıştırdığında düşman çıkmaz. Önce dinlenip enerji kazan.")
+            else:
+                if random.random() < 0.25:
+                    print("Suda yaratık!")
+                    if not savas({'name': 'Su Canavarı', 'guc': 2, 'hp': 3, 'xp': 4}):
+                        return False
+                else:
+                    print("Bir şey bulamadın.")
+        elif choice == "topla":
+            if not consume_energy(1):
+                print("Yeterli enerjin yok. Toplamak için dinlen.")
+            else:
+                r = random.random()
+                if r < 0.45:
+                    envanter.append(ITEM_ODUN); print("Odun topladın.")
+                elif r < 0.9:
+                    envanter.append(ITEM_TAS); print("Taş buldun."); stats["tas"] += 1; check_achievements()
+                else:
+                    print("Topladın ama bir şey çıkmadı.")
+            if random.random() < 0.15:
+                rod_type = try_drop_rod()
+                if rod_type:
+                    info = RODS[rod_type]
+                    oltalar.append({"type": rod_type, "durability": info["durability"], "quality": info["quality"]})
+                    print(f"Toplarken bir {display_rod({'type':rod_type,'durability':info['durability'],'quality':info['quality']})} buldun!")
+        elif choice == "envanter":
+            envanter_menu()
+        elif choice == CMD_GERI:
+            clear_screen()
+            return True
+
+def magara():
+    global altin, can, equipped_kazma
+    clear_screen()
+    print("\n--- Mağara ---")
+    while True:
+        print("Seçenekler: isik (1) / ilerle (2) / kaz (3) / geri (4) / envanter (5)")
+        raw = input().strip()
+        if raw.isdigit():
+            idx = int(raw) - 1
+            mapping = {0: "isik", 1: "ilerle", 2: "kaz", 3: CMD_GERI, 4: "envanter"}
+            choice = mapping.get(idx, None)
+            if not choice:
+                print("Geçersiz komut yazdın."); continue
+        else:
+            n = normalize(raw)
+            if n in ("isik", "isikyak", "1"):
+                choice = "isik"
+            elif n == "ilerle" or n == "2":
+                choice = "ilerle"
+            elif n == "kaz" or n == "3":
+                choice = "kaz"
+            elif n == CMD_GERI or n == "4":
+                choice = CMD_GERI
+            elif n == "envanter" or n == "5":
+                choice = "envanter"
+            else:
+                print("Geçersiz komut yazdın."); continue
+
+        if choice == "isik":
+            global sandik_done
+            if sandik_done:
+                print("Burada bir sandık vardı ama zaten açılmış.")
+            else:
+                print("Meşale yaktın. Sandık var.")
+                while True:
+                    a = input("Sandığı aç (ac) / incele / geri\n").strip()
+                    na = normalize(a)
+                    if na == "ac" or na == "1":
+                        print("Sandık açıldı: +2 altın, anahtar; tuzak -1 can")
+                        altin += 2
+                        envanter.append(ITEM_ANAHTAR)
+                        can -= 1
+                        if can <= 0:
+                            print("Tuzak öldürdü.")
+                            return False
+                        sandik_done = True
+                        break
+                    elif na == "incele" or na == "2":
+                        print("Eski sandık.")
+                    elif na == CMD_GERI or na == "3":
+                        break
+                    else:
+                        print("Geçersiz komut yazdın.")
+        elif choice == "ilerle":
+            if ENERGY <= 0:
+                print("Enerjin 0 olduğu için mağarada ilerlerken düşman çıkmaz. Önce dinlenip enerji kazan.")
+            else:
+                if random.random() < 0.5:
+                    if not savas({'name': 'Mağara Gölgesi', 'guc': 3, 'hp': 5, 'xp': 6}):
+                        return False
+                else:
+                    if bilmece_done:
+                        print("Yazıt buldun ama bilmece zaten çözüldü.")
+                    else:
+                        print("Yazıt buldun. Bilmece var.")
+                        bilmece()
+        elif choice == "kaz":
+            # Sadece kuşanmış kazma ile kazma yapılmasına izin ver
+            if not equipped_kazma:
+                print("Madencilik yapmak için önce bir kazma kuşanmalısın.")
+                continue
+
+            # Enerji kontrolü
+            if not consume_energy(1):
+                print("Yeterli enerjin yok. Kazmak için dinlen.")
+                continue
+
+            # Kuşanmış kazmayı güvenli şekilde al
+            kazma = equipped_kazma
+            # Eğer kuşanmış kazma dict değilse (garanti için), kazmalar listesinden eşleşeni bul
+            if not isinstance(kazma, dict):
+                found = None
+                for k in kazmalar:
+                    if normalize(k.get("type", "")) == normalize(item_type(kazma)):
+                        found = k
+                        break
+                if found:
+                    kazma = found
+
+            # Dayanıklılık kontrolü
+            dur = kazma.get("durability", 0) if isinstance(kazma, dict) else 0
+            if dur <= 0:
+                print(f"{display_kazma(kazma)} dayanıklılığı kalmamış. Kuşanmış kazma kaldırılıyor.")
+                # Temizle
+                try:
+                    if kazma in kazmalar:
+                        kazmalar.remove(kazma)
+                except Exception:
+                    pass
+                if equipped_kazma is kazma:
+                    equipped_kazma = None
+                continue
+
+            # Madencilik sonucu
+            kazma["durability"] = dur - 1
+
+            # --- Yeni ekleme: kalan dayanıklılığı göster ---
+            # Maks dayanıklılığı KAZMA_TYPES sözlüğünden al (yoksa mevcut + 1 kullan)
+            try:
+                type_key = normalize(kazma.get("type", ""))
+                max_dur = KAZMA_TYPES.get(type_key, {}).get("durability", None)
+                if max_dur is None:
+                    # Eğer tip anahtarından max bulunamazsa, tahmini max = önceki dur (dur) + 1
+                    max_dur = dur
+                print(f"Kazmanın kalan dayanıklılığı: {kazma.get('durability', 0)}/{max_dur}")
+            except Exception:
+                # Hata olursa yine de mevcut dayanıklılığı göster
+                print(f"Kazmanın kalan dayanıklılığı: {kazma.get('durability', 0)}/{dur}")
+
+            r = random.random()
+            if r < 0.01:
+                envanter.append(ITEM_ELMAS)
+                print("Kazdın ve nadir bir Elmas buldun!")
+            elif r < 0.6:
+                envanter.append(ITEM_TAS)
+                print("Kazdın ve taş buldun.")
+                stats["tas"] = stats.get("tas", 0) + 1
+                check_achievements()
+            elif r < 0.9:
+                envanter.append(ITEM_DEMIR)
+                print("Kazdın ve demir buldun!")
+                stats["demir"] = stats.get("demir", 0) + 1
+            else:
+                print("Kazdın ama bir şey çıkmadı.")
+
+            # Kazma kırılma kontrolü
+            if kazma.get("durability", 0) <= 0:
+                print(f"{display_kazma(kazma)} kırıldı.")
+                try:
+                    if kazma in kazmalar:
+                        kazmalar.remove(kazma)
+                except ValueError:
+                    pass
+                if equipped_kazma is kazma:
+                    equipped_kazma = None
+
+            continue
+        elif choice == "envanter":
+            envanter_menu()
+        elif choice == CMD_GERI:
+            clear_screen()
+            return True
+
+def bilmece():
+    global bilmece_done, envanter
+    if bilmece_done:
+        print("Bu bilmece zaten çözüldü.")
+        return
+
+    print("\nYazıt: 'Sabah dört ayaklı, öğlen iki ayaklı, akşam üç ayaklı olan nedir?'")
+    attempts = 3
+    while attempts > 0:
+        ans = input("Cevap:\n").strip()
+        if normalize(ans) in ("insan", "insanlar"):
+            print("Doğru! İksir düştü.")
+            envanter.append(ITEM_IKSIR)
+            bilmece_done = True
+            return
+        attempts -= 1
+        print(f"Yanlış. Kalan hak: {attempts}")
+    print("Çözemedin.")
+
+# -------------------------
+# Tüccar ve kale
+# -------------------------
+def tuccar_menu():
+    global altin
+    print("\n--- Tüccar ---")
+    prices = {
+        ITEM_ELMA: 1,
+        ITEM_BALTA: 2,
+        ITEM_KILIC: 4,
+        ITEM_EFSANE_KILIC: 12
+    }
+    print("Mevcut ürünler ve fiyatları:")
+    for k, p in prices.items():
+        print(f"- {display_name(k)}: {p} altın")
+    while True:
+        print("Tüccar: al <ürün> / sat <ürün xadet> / geri")
+        cmd = input().strip()
+        if not cmd:
+            continue
+        parts = cmd.split()
+        action = normalize(parts[0])
+        rest = " ".join(parts[1:]).strip()
+        if action == CMD_GERI:
+            return
+        if action == "al":
+            if not rest:
+                print("Ne almak istiyorsun?")
+                continue
+            n = normalize(rest)
+            if n == normalize(ITEM_ELMA):
+                if altin >= prices[ITEM_ELMA]:
+                    altin -= prices[ITEM_ELMA]; envanter.append(ITEM_ELMA); print("Elma alındı.")
+                else:
+                    print("Altın yok.")
+            elif n == normalize(ITEM_BALTA):
+                if altin >= prices[ITEM_BALTA]:
+                    altin -= prices[ITEM_BALTA]; envanter.append(ITEM_BALTA); print("Balta alındı.")
+                else:
+                    print("Altın yok.")
+            elif n == normalize(ITEM_KILIC):
+                if altin >= prices[ITEM_KILIC]:
+                    altin -= prices[ITEM_KILIC]; envanter.append(ITEM_KILIC); print("Kılıç alındı.")
+                else:
+                    print("Altın yok.")
+            elif n in ("efsane", "efsane_kilic", normalize(ITEM_EFSANE_KILIC)):
+                if altin >= prices[ITEM_EFSANE_KILIC]:
+                    altin -= prices[ITEM_EFSANE_KILIC]; envanter.append(ITEM_EFSANE_KILIC); print("Efsane Kılıç alındı.")
+                else:
+                    print("Altın yok.")
+            else:
+                print("Tüccarda böyle bir ürün yok.")
+        elif action == "sat":
+            if not rest:
+                print("Ne satmak istiyorsun? Örneğin: 'sat balta x1'")
+                continue
+            name_part, cnt = parse_display_arg(rest)
+            if not name_part:
+                print("Lütfen 'İsim xadet' formatında yaz. Örneğin: 'balta x1'")
+                continue
+            sold = 0
+            for _ in range(cnt):
+                if remove_from_inventory(name_part, crafted_only=True):
+                    altin += 1
+                    sold += 1
+                else:
+                    break
+            if sold == 0:
+                print("Satacak böyle bir eşya yok.")
+            else:
+                print(f"{sold} adet {name_part} satıldı. +{sold} altın.")
+        else:
+            print("Geçersiz komut.")
+
+def gelistirme_ustasi():
+    global altin, weapon_slot, shield_slot, envanter
+
+    print("\n--- Geliştirme Ustası ---")
+    while True:
+        print("Seçenekler: silah (1) / kalkan (2) / geri (3)")
+        raw = input().strip()
+
+        if raw.isdigit():
+            idx = int(raw) - 1
+            mapping = {0: "silah", 1: "kalkan", 2: CMD_GERI}
+            secim = mapping.get(idx, None)
+            if not secim:
+                print("Geçersiz komut yazdın.")
+                continue
+        else:
+            n = normalize(raw)
+            if n == "silah" or n == "1":
+                secim = "silah"
+            elif n == "kalkan" or n == "2":
+                secim = "kalkan"
+            elif n == CMD_GERI or n == "3":
+                secim = CMD_GERI
+            else:
+                print("Geçersiz komut yazdın.")
+                continue
+
+        if secim == CMD_GERI:
+            clear_screen()
+            return
+
+        if secim == "silah":
+            if not weapon_slot:
+                print("Önce bir silah kuşanmalısın.")
+                continue
+
+            wkey = normalize(item_type(weapon_slot))
+            if wkey not in {
+                normalize(ITEM_BALTA),
+                normalize(ITEM_KILIC),
+                normalize(ITEM_EFSANE_KILIC),
+                normalize(ITEM_YADIGAR)
+            }:
+                print("Bu eşya silah değil.")
+                continue
+
+            # Silahı dict'e çevir ki upgrade kalıcı olsun
+            if not isinstance(weapon_slot, dict):
+                weapon_slot = {
+                    "type": item_type(weapon_slot),
+                    "durability": WEAPON_TYPES.get(item_type(weapon_slot), {}).get("durability", 1),
+                    "upgrade": 0
+                }
+
+            # Envanterdeki aynı silahı da dict'e bağla
+            for i, e in enumerate(envanter):
+                if normalize(item_type(e)) == wkey:
+                    envanter[i] = weapon_slot
+                    break
+
+            mevcut_seviye = weapon_slot.get("upgrade", 0)
+            if weapon_slot["upgrade"] >= 10:
+                print("Bu silah daha fazla geliştirilemez.")
+                continue
+            # Fiyatlandırma sistemi
+            cost = 2 * (2 ** mevcut_seviye)
+
+            if altin < cost:
+                print(f"Yetersiz altın. Gerekli altın: {cost}")
+                continue
+
+            altin -= cost
+            weapon_slot["upgrade"] = mevcut_seviye + 1
+            print(f"Silah geliştirildi. Yeni seviye: +{weapon_slot['upgrade']}")
+            continue
+
+        if secim == "kalkan":
+            if not shield_slot:
+                print("Önce bir kalkan kuşanmalısın.")
+                continue
+
+            if normalize(item_type(shield_slot)) != normalize(ITEM_KALKAN):
+                print("Bu eşya kalkan değil.")
+                continue
+
+            # Kalkanı dict'e çevir ki upgrade kalıcı olsun
+            if not isinstance(shield_slot, dict):
+                shield_slot = {
+                    "type": item_type(shield_slot),
+                    "upgrade": 0
+                }
+
+            # Envanterde aynı kalkan varsa onu da dict'e bağla
+            skey = normalize(item_type(shield_slot))
+            for i, e in enumerate(envanter):
+                if normalize(item_type(e)) == skey:
+                    envanter[i] = shield_slot
+                    break
+
+            mevcut_seviye = shield_slot.get("upgrade", 0)
+            if mevcut_seviye >= 5:
+                print("Bu kalkan daha fazla geliştirilemez.")
+                continue
+            # Kalkan fiyatı da her seviyede 2 kat artsın
+            cost = 2 * (2 ** mevcut_seviye)
+
+            if altin < cost:
+                print(f"Yetersiz altın. Gerekli altın: {cost}")
+                continue
+
+            altin -= cost
+            shield_slot["upgrade"] = mevcut_seviye + 1
+            print(f"Kalkan geliştirildi. Yeni seviye: +{shield_slot['upgrade']}")
+            continue
+
+def kale():
+    while True:
+        clear_screen()
+        print("\n--- Kale ---")
+
+        print("Seçenekler: usta (1) / geri (2)")
+        raw = input().strip()
+
+        if raw.isdigit():
+            idx = int(raw) - 1
+            mapping = {
+                0: "usta",
+                1: CMD_GERI
+            }
+            choice = mapping.get(idx, None)
+            if not choice:
+                print("Geçersiz komut yazdın.")
+                continue
+        else:
+            n = normalize(raw)
+            if n == "usta" or n == "1":
+                choice = "usta"
+            elif n == CMD_GERI or n == "2":
+                choice = CMD_GERI
+            else:
+                print("Geçersiz komut yazdın.")
+                continue
+
+        if choice == "usta":
+            gelistirme_ustasi()
+        elif choice == CMD_GERI:
+            clear_screen()
+            return True
+
+# -------------------------
+# Köy, görevler, tüccar
+# -------------------------
+def koy():
+    global altin, cat_found, fireball_skill_owned, cat_task_accepted
+    clear_screen()
+    print("\n--- Köy ---")
+    while True:
+        print("Seçenekler: han (1) / kuyu (2) / geri (3) / envanter (4) / tuccar (5) / koylu (6)")
+        raw = input().strip()
+        choice = None
+        if raw.isdigit():
+            idx = int(raw) - 1
+            mapping = {0: "han", 1: "kuyu", 2: CMD_GERI, 3: "envanter", 4: "tuccar", 5: "koylu"}
+            choice = mapping.get(idx, None)
+            if choice is None:
+                print("Geçersiz komut yazdın.")
+                continue
+        else:
+            n = normalize(raw)
+            if n == "han" or n == "1":
+                choice = "han"
+            elif n == "kuyu" or n == "2":
+                choice = "kuyu"
+            elif n == CMD_GERI or n == "3":
+                choice = CMD_GERI
+            elif n == "envanter" or n == "4":
+                choice = "envanter"
+            elif n == "tuccar" or n == "5":
+                choice = "tuccar"
+            elif n in ("koylu", "köylü") or n == "6":
+                choice = "koylu"
+            else:
+                print("Geçersiz komut yazdın."); continue
+
+        if choice == "han":
+            enter_inn()
+        elif choice == "kuyu":
+            # Kuyu davranışı: eğer görev kabul edildiyse kediyi arama şansı var
+            if 'cat_task_accepted' in globals() and cat_task_accepted and not cat_found:
+                if random.random() < 0.5:
+                    cat_found = True
+                    print("Kediyi buldun!")
+                else:
+                    print("Kuyuya baktın. Bir şey çıkmadı.")
+            else:
+                print("Kuyuya baktın. Bir şey çıkmadı.")
+        elif choice == "envanter":
+            envanter_menu()
+        elif choice == "tuccar":
+            tuccar_menu()
+        elif choice == "koylu":
+            # Köylü etkileşimi: görev teklif eder veya doğrudan teslim sorgusu yapar
+            if 'cat_task_accepted' not in globals():
+                cat_task_accepted = False
+
+            if fireball_skill_owned:
+                print("Köylü: 'Kedim için çok teşekkür ederim, yardımın için minnettarım!'")
+            elif cat_task_accepted:
+                while True:
+                    resp = input("Köylü: 'Kedimi bulabildin mi?' (evet/hayır) ").strip()
+                    r = normalize(resp)
+                    if r in ("evet", "e", "yes", "y"):
+                        # oyuncu evet dedi
+                        if cat_found:
+                            print("Köylü: 'Çok teşekkür ederim! İşte hediyen.'")
+                            fireball_skill_owned = True
+                            cat_task_accepted = False
+                            cat_found = False
+                            print("Ateş Topu skillini kazandın! Savaşta 'ates' komutunu kullanabilirsin. 50 Enerji harcar. Kullanıldıktan sonra 2 defa 'saldiri' kullanarak tekrar ateş topunu kullanabilirsin.")
+                        else:
+                            print("Köylü: 'Bu benim kedim değil.'")
+                        break
+                    elif r in ("hayir", "hayır", "h", "no", "n"):
+                        # oyuncu hayır dedi
+                        if cat_found:
+                            # kedi bulunmuş ama oyuncu hayır dedi -> emin misin diye sor
+                            while True:
+                                sure = input("Köylü: 'Emin misin? (evet/hayır)' ").strip()
+                                s = normalize(sure)
+                                if s in ("evet", "e", "yes", "y"):
+                                    print("Köylü: 'Peki, tekrar görüşmek üzere.'")
+                                    break
+                                elif s in ("hayir", "hayır", "h", "no", "n"):
+                                    print("Köylü: 'Ah! Çok teşekkürler, işte hediyen.'")
+                                    fireball_skill_owned = True
+                                    cat_task_accepted = False
+                                    cat_found = False
+                                    print("Ateş Topu skillini kazandın! Savaşta 'ates' komutunu kullanabilirsin. 50 Enerji harcar. Kullanıldıktan sonra 2 defa 'saldiri' kullanarak tekrar ateş topunu kullanabilirsin.")
+                                    break
+                                else:
+                                    print("Lütfen 'evet' veya 'hayır' yaz.")
+                            break
+                        else:
+                            # kedi henüz bulunmamış; yönlendirme yerine yine soruyu bitirip bekle
+                            print("Köylü: 'Peki, bulursan gel tekrar.'")
+                            break
+                    else:
+                        print("Lütfen 'evet' veya 'hayır' yaz.")
+            else:
+                # Görev henüz kabul edilmemiş: teklif et
+                print("\nKöylü: 'Kedim kayboldu. Bulursan sana bir hediye vereceğim.'")
+                while True:
+                    ans = input("Görevi kabul eder misin? (evet/hayır) ").strip()
+                    a = normalize(ans)
+                    if a in ("evet", "e", "yes", "y"):
+                        cat_task_accepted = True
+                        print("Görevi kabul ettin. Kuyuya bakarak kediyi arayabilirsin.")
+                        # Eğer görev kabul edilirken kedi zaten bulunmuşsa doğrudan teslim sorgusu yap
+                        if cat_found:
+                            while True:
+                                resp = input("Köylü: 'Kedimi bulabildin mi?' (evet/hayır) ").strip()
+                                r = normalize(resp)
+                                if r in ("evet", "e", "yes", "y"):
+                                    print("Köylü: 'Çok teşekkür ederim! İşte hediyen.'")
+                                    fireball_skill_owned = True
+                                    cat_task_accepted = False
+                                    cat_found = False
+                                    print("Ateş Topu skillini kazandın! Savaşta 'ates' komutunu kullanabilirsin. Enerji -50; kullanıldıktan sonra belirlenen sayıda 'saldir' yapmalısın.")
+                                    break
+                                elif r in ("hayir", "hayır", "h", "no", "n"):
+                                    print("Köylü: 'Peki, bulursan gel tekrar.'")
+                                    break
+                                else:
+                                    print("Lütfen 'evet' veya 'hayır' yaz.")
+                        break
+                    elif a in ("hayir", "hayır", "h", "no", "n"):
+                        print("Köylü: 'Peki, haberin olsun. Bulursan gel.'")
+                        break
+                    else:
+                        print("Lütfen 'evet' veya 'hayır' yaz.")
+        elif choice == CMD_GERI:
+            clear_screen()
+            return
+
+# -------------------------
+# Ana döngü
+# -------------------------
+def main():
+    clear_screen()
+    print("RPG'ye hoşgeldin!")
+    while True:
+        status()
+        print("\nGidebileceğin yerler: dere (1) / magara (2) / koy (3) / kale (4) / zindan (5) / envanter (6) / craft (7) / basarim (8)")
+        cmd = input().strip()
+        n = normalize(cmd)
+        if n in (normalize("dere"), "1"):
+            if dere() is False:
+                break
+        elif n in (normalize("magara"), "2"):
+            if magara() is False:
+                break
+        elif n in (normalize("koy"), "3"):
+            if koy() is False:
+                break
+        elif n in (normalize("kale"), "4"):
+            if kale() is False:
+                break
+        elif n in (normalize("zindan"), "5"):
+            if enter_dungeon() is False:
+                break
+        elif n in (normalize("envanter"), "6"):
+            envanter_menu()
+        elif n in (normalize("craft"), "7"):
+            craft_menu()
+        elif n == (normalize("copyright")):
+            print("Copyright: Luthyrel")
+        elif n in (normalize("basarim"), "8"):
+            show_achievements()
+            input("Devam etmek için Enter'a bas...")
+        else:
+            print("Geçerli bir yer yazmadın.")
+
+if __name__ == "__main__":
+    migrate_envanter()
+    main()
